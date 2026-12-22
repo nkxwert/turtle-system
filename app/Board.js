@@ -714,7 +714,7 @@ export default function Board({ signedIn }) {
               onClick={() => {
                 if (
                   confirm(
-                    "현재 기록은 번호가 붙은 별도 시트에 보관됩니다.\n전체 학생과 팀 점수를 초기화할까요?",
+                    "현재 기록은 점수 시트의 구분선 아래에 남습니다.\n전체 학생과 팀 점수를 초기화할까요?",
                   )
                 )
                   confirmRound(data.round);

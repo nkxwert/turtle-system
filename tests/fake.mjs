@@ -11,6 +11,19 @@ export const book = {
     const t = {
       name,
       values: [],
+      notes: [],
+      insertRowsBefore(n, count) {
+        this.values.splice(
+          n - 1,
+          0,
+          ...Array.from({ length: count }, () => []),
+        );
+        this.notes.splice(n - 1, 0, ...Array(count).fill(""));
+      },
+      deleteRows(n, count) {
+        this.values.splice(n - 1, count);
+        this.notes.splice(n - 1, count);
+      },
       getLastRow() {
         return this.values.length;
       },
@@ -19,7 +32,7 @@ export const book = {
         this.values.push(row);
       },
       deleteRow(n) {
-        this.values.splice(n - 1, 1);
+        this.deleteRows(n, 1);
       },
       getSheetId: () => id,
       getName() {
@@ -35,10 +48,20 @@ export const book = {
       setFrozenRows() {},
       getRange(n, col, count, width) {
         return {
+          getValue: () => t.values[n - 1]?.[col - 1] ?? "",
+          setNote: (v) => (t.notes[n - 1] = v),
+          getNote: () => t.notes[n - 1] || "",
+          setFontColor() {},
+          setBorder() {},
           createTextFinder(op) {
             return {
               matchEntireCell() {
                 return this;
+              },
+              findAll() {
+                return t.values.flatMap((r, i) =>
+                  r[0] === op ? [{ getRow: () => i + 1 }] : [],
+                );
               },
               findNext() {
                 return t.values.some((row) => row[0] === op);
@@ -83,6 +106,7 @@ const ctx = {
   },
   LockService: { getScriptLock: () => ({ waitLock() {}, releaseLock() {} }) },
   SpreadsheetApp: {
+    BorderStyle: { SOLID_THICK: 1 },
     getActiveSpreadsheet: () => book,
     openById: () => book,
     flush() {},
@@ -96,3 +120,4 @@ vm.runInNewContext(readFileSync("Sheet.gs", "utf8"), ctx);
 ctx.setup();
 export const gas = (body) =>
   JSON.parse(ctx.doPost({ postData: { contents: JSON.stringify(body) } }));
+export const setup = ctx.setup;
