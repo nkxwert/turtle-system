@@ -109,7 +109,11 @@ input:focus {
 }
 .team0 {
   background: #fef2f2;
-  color: #bc2424;
+}
+.team0,
+.choice.team0[aria-pressed],
+.rabbit-label {
+  color: #c81e1e;
 }
 .team1 {
   background: #e1faf1;
@@ -419,4 +423,7 @@ input {
   .spin {
     animation: none;
   }
+}
+select.rabbit-label option:not(.rabbit-label) {
+  color: #18253e;
 }

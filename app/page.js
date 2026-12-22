@@ -283,13 +283,18 @@ export default function Page() {
                   onChange={(e) => search(e.target.value)}
                 />
                 <select
+                  className={filter === "0" ? "rabbit-label" : undefined}
                   aria-label="팀"
                   value={filter}
                   onChange={(e) => select(e.target.value)}
                 >
                   <option value="">전체</option>
                   {teams.map((t, i) => (
-                    <option value={i} key={t}>
+                    <option
+                      className={i === 0 ? "rabbit-label" : undefined}
+                      value={i}
+                      key={t}
+                    >
                       {t}
                     </option>
                   ))}
@@ -333,7 +338,11 @@ export default function Page() {
                       <tr key={r.id} onClick={() => !busy && open(r)}>
                         <td>{r.id}</td>
                         <td>{r.name}</td>
-                        <td>{teams[r.team]}</td>
+                        <td
+                          className={r.team === 0 ? "rabbit-label" : undefined}
+                        >
+                          {teams[r.team]}
+                        </td>
                         {r.scores.map((s, i) => (
                           <td key={i}>{s ?? "–"}</td>
                         ))}
