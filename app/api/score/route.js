@@ -25,7 +25,7 @@ export async function POST(req) {
   if (!password || !url || !key)
     return error(503, "관리자 및 시트 설정이 필요합니다.");
   try {
-    const { action, pin, row } = await req.json();
+    const { action, pin, row, round } = await req.json();
     if (action === "logout") {
       const r = NextResponse.json({});
       r.cookies.delete("admin");
@@ -36,6 +36,9 @@ export async function POST(req) {
       if (!equal(pin, password)) return error(401, "비밀번호를 확인하세요.");
     } else if (!(Number(exp) > Date.now() && equal(sig, sign(exp))))
       return error(401, "다시 로그인하세요.");
+    const reset = action === "reset";
+    if (reset && !Number.isSafeInteger(round))
+      return error(400, "Apps Script를 업데이트하고 새로고침하세요.");
     const deleting = action === "delete";
     const saving = action === "save";
     if (
@@ -67,6 +70,8 @@ export async function POST(req) {
       body: JSON.stringify({
         key,
         compact: true,
+        reset,
+        round,
         row: saving ? row : null,
         remove: deleting ? { id: row.id, version: row.version } : null,
       }),
@@ -77,6 +82,8 @@ export async function POST(req) {
       return error(409, "시트가 변경됐습니다. 새로고침 후 다시 입력하세요.");
     if (!res.ok) throw Error();
     const headers = { "Cache-Control": "no-store" };
+    if (reset && (!data.archived || data.round === round))
+      return error(502, "Apps Script를 업데이트하세요.");
     if (deleting) {
       if (data.deleted !== row.id)
         return error(502, "삭제하려면 Apps Script를 업데이트하세요.");

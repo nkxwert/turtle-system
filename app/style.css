@@ -427,3 +427,40 @@ input {
 select.rabbit-label option:not(.rabbit-label) {
   color: #18253e;
 }
+.manage a,
+.reset-all {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-height: 44px;
+  font-size: 14px;
+}
+.manage a {
+  color: #2455df;
+  padding-inline: 6px;
+}
+.manage a svg,
+.reset-all svg {
+  width: 16px;
+  height: 16px;
+}
+.reset-all {
+  margin: 24px auto 36px;
+  color: #b32626;
+}
+.reset-all:hover {
+  background: #fee2e2;
+  color: #9a1717;
+}
+@media (max-width: 420px) {
+  .manage .primary {
+    padding: 8px 10px;
+    gap: 3px;
+  }
+  .manage a {
+    padding: 0;
+  }
+  .manage button[aria-label] {
+    padding: 8px;
+  }
+}

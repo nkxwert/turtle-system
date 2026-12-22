@@ -2,6 +2,8 @@
 import { useState, useEffect } from "react";
 import {
   Flag,
+  ExternalLink,
+  RotateCcw,
   Rabbit,
   Turtle,
   LogOut,
@@ -73,6 +75,7 @@ export default function Page() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           action,
+          round: data?.round,
           pin,
           row: action === "save" ? entry : target,
         }),
@@ -83,7 +86,13 @@ export default function Page() {
         if (action !== "read" || res.status !== 401) say(result.message);
         return;
       }
-      if (action === "delete") {
+      if (action === "reset") {
+        set(result);
+        edit(blank);
+        search("");
+        select("");
+        say("전체 초기화 완료");
+      } else if (action === "delete") {
         set({ ...data, rows: data.rows.filter((r) => r.id !== target.id) });
         if (row.id === target.id) edit(blank);
         say("삭제 완료");
@@ -230,13 +239,23 @@ export default function Page() {
             {list ? "점수 관리" : row.version ? "점수 수정" : "점수 입력"}
           </h1>
           {list ? (
-            <div className="flex">
+            <div className="flex manage">
+              {data.sheetUrl && (
+                <a
+                  href={data.sheetUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                >
+                  시트 열기
+                  <ExternalLink />
+                </a>
+              )}
               <button
                 aria-label="새로고침"
                 disabled={!!busy}
                 onClick={() => request("read")}
               >
-                <RefreshCw className={busy ? "spin" : ""} />
+                <RefreshCw className={busy === "read" ? "spin" : ""} />
               </button>
               <button
                 className="primary"
@@ -362,6 +381,25 @@ export default function Page() {
               </div>
               {!visible.length && <small>표시할 기록이 없습니다</small>}
             </section>
+            <button
+              className="reset-all"
+              disabled={!!busy}
+              onClick={() => {
+                if (
+                  confirm(
+                    "현재 기록은 번호가 붙은 별도 시트에 보관됩니다.\n전체 학생과 팀 점수를 초기화할까요?",
+                  )
+                )
+                  request("reset");
+              }}
+            >
+              {busy === "reset" ? (
+                <LoaderCircle className="spin" />
+              ) : (
+                <RotateCcw />
+              )}
+              전체 초기화
+            </button>
           </>
         ) : (
           <section className="entry">
