@@ -36,14 +36,27 @@ export async function POST(req) {
       if (!equal(pin, password)) return error(401, "비밀번호를 확인하세요.");
     } else if (!(Number(exp) > Date.now() && equal(sig, sign(exp))))
       return error(401, "다시 로그인하세요.");
+    const deleting = action === "delete";
+    const saving = action === "save";
     if (
-      action === "save" &&
+      (saving || deleting) &&
+      (!row ||
+        typeof row.id !== "string" ||
+        !/^\d{1,12}$/.test(row.id) ||
+        !Number.isSafeInteger(row.version) ||
+        row.version < (deleting ? 1 : 0))
+    )
+      return error(400, "기록을 확인하세요.");
+    if (
+      saving &&
       (!row ||
         !/^\d{1,12}$/.test(row.id) ||
         typeof row.id !== "string" ||
         !/^[\p{L}][\p{L} .'-]{0,39}$/u.test(row.name) ||
         ![0, 1].includes(row.team) ||
         !Array.isArray(row.scores) ||
+        !Array.isArray(row.missions) ||
+        row.scores.length !== row.missions.length ||
         !row.scores.every(
           (s) => s === null || (Number.isInteger(s) && s >= 0 && s <= 999999),
         ))
@@ -51,14 +64,30 @@ export async function POST(req) {
       return error(400, "입력값을 확인하세요.");
     const res = await fetch(url, {
       method: "POST",
-      body: JSON.stringify({ key, row: action === "save" ? row : null }),
+      body: JSON.stringify({
+        key,
+        compact: true,
+        row: saving ? row : null,
+        remove: deleting ? { id: row.id, version: row.version } : null,
+      }),
       cache: "no-store",
     });
     const data = await res.json();
     if (data.conflict)
       return error(409, "시트가 변경됐습니다. 새로고침 후 다시 입력하세요.");
-    if (!res.ok || !data.missions?.length || !Array.isArray(data.rows))
-      throw Error();
+    if (!res.ok) throw Error();
+    const headers = { "Cache-Control": "no-store" };
+    if (deleting) {
+      if (data.deleted !== row.id)
+        return error(502, "삭제하려면 Apps Script를 업데이트하세요.");
+      return NextResponse.json({ deleted: data.deleted }, { headers });
+    }
+    if (saving) {
+      const saved = data.saved ?? data.rows?.find((r) => r.id === row.id);
+      if (saved?.id !== row.id || !(saved.version > row.version)) throw Error();
+      return NextResponse.json({ saved }, { headers });
+    }
+    if (!data.missions?.length || !Array.isArray(data.rows)) throw Error();
     const r = NextResponse.json(data, {
       headers: { "Cache-Control": "no-store" },
     });

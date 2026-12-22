@@ -39,7 +39,7 @@ function doPost(e) {
       ContentService.MimeType.JSON,
     );
   const p = PropertiesService.getScriptProperties(),
-    { key, row } = JSON.parse(e.postData.contents);
+    { key, row, compact, remove } = JSON.parse(e.postData.contents);
   if (!key || key !== p.getProperty("key")) return json({});
   const lock = LockService.getScriptLock();
   lock.waitLock(15000);
@@ -56,6 +56,14 @@ function doPost(e) {
       missions.some((x) => !x)
     )
       return json({});
+    if (remove) {
+      const i = values.findIndex((v) => String(v[0]) === remove.id);
+      if (i < 0 || Number(values[i][head.length - 1]) !== remove.version)
+        return json({ conflict: true });
+      s.deleteRow(i + 2);
+      SpreadsheetApp.flush();
+      return json({ deleted: remove.id });
+    }
     if (row) {
       const i = values.findIndex((v) => String(v[0]) === row.id);
       if (
@@ -70,10 +78,20 @@ function doPost(e) {
         teams[row.team],
         ...row.scores.map((x) => (x === null ? "" : x)),
         row.scores.reduce((a, b) => a + b, 0),
-        row.version + 1,
+        Math.max(Date.now(), row.version + 1),
       ];
       s.getRange(n + 2, 1, 1, head.length).setValues([v]);
       SpreadsheetApp.flush();
+      if (compact)
+        return json({
+          saved: {
+            id: row.id,
+            name: row.name,
+            team: row.team,
+            scores: row.scores,
+            version: v[v.length - 1],
+          },
+        });
       values[n] = v;
     }
     return json({

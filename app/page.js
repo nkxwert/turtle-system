@@ -10,14 +10,11 @@ import {
   Plus,
   RefreshCw,
   ChevronRight,
-  LockKeyhole,
+  LoaderCircle,
+  Trash2,
 } from "lucide-react";
 
 const teams = ["토끼팀", "거북이팀"];
-const sample = {
-  missions: Array.from({ length: 5 }, (_, i) => "미션 0" + (i + 1)),
-  rows: [],
-};
 const total = (row) => row.scores.reduce((a, b) => a + Number(b), 0);
 const blank = { id: "", name: "", team: null, scores: [], version: 0 };
 function Team({ i }) {
@@ -34,37 +31,36 @@ function Logo() {
       <i>
         <Flag fill="white" />
       </i>
-      미션보드
     </strong>
   );
 }
 
 export default function Page() {
   const [data, set] = useState(null),
-    [demo, preview] = useState(false),
-    [busy, wait] = useState(false);
+    [busy, wait] = useState("read");
   const [row, edit] = useState(blank),
     [list, show] = useState(false),
     [msg, say] = useState("");
   const [q, search] = useState(""),
     [filter, select] = useState("");
-  const patch = (x) => edit({ ...row, ...x });
+  const patch = (x) => {
+    say("");
+    edit({ ...row, ...x });
+  };
   function open(x) {
     edit(x);
     show(false);
     say("");
   }
-  async function request(action, pin) {
-    wait(true);
+  async function request(action, pin, target) {
+    wait(action);
     say("");
     try {
       if (action === "logout") {
         set(null);
         open(blank);
-        if (demo) {
-          preview(false);
-          return;
-        }
+        search("");
+        select("");
       }
       const entry = {
         ...row,
@@ -72,37 +68,36 @@ export default function Page() {
         missions: data?.missions,
         scores: data?.missions.map((_, i) => row.scores[i] ?? null),
       };
-      if (demo) {
-        if (action === "save")
-          set({
-            ...data,
-            rows: [
-              ...data.rows.filter((r) => r.id !== row.id),
-              { ...entry, version: row.version + 1 },
-            ],
-          });
-      } else {
-        const res = await fetch("/api/score", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            action,
-            pin,
-            row: action === "save" ? entry : null,
-          }),
-        });
-        const result = await res.json();
-        if (!res.ok) {
-          if (res.status === 401) set(null);
-          if (action !== "read" || res.status !== 401) say(result.message);
-          return;
-        }
-        if (action !== "logout") set(result);
+      const res = await fetch("/api/score", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          action,
+          pin,
+          row: action === "save" ? entry : target,
+        }),
+      });
+      const result = await res.json();
+      if (!res.ok) {
+        if (res.status === 401) set(null);
+        if (action !== "read" || res.status !== 401) say(result.message);
+        return;
       }
-      if (action === "save") {
+      if (action === "delete") {
+        set({ ...data, rows: data.rows.filter((r) => r.id !== target.id) });
+        if (row.id === target.id) edit(blank);
+        say("삭제 완료");
+      } else if (action === "save") {
+        const updated = result.saved;
+        set({
+          ...data,
+          rows: row.version
+            ? data.rows.map((r) => (r.id === updated.id ? updated : r))
+            : [...data.rows, updated],
+        });
         open(blank);
         say("저장 완료");
-      }
+      } else if (action !== "logout") set(result);
     } catch {
       say("연결을 확인하세요.");
     } finally {
@@ -112,6 +107,15 @@ export default function Page() {
   useEffect(() => {
     request("read");
   }, []);
+  useEffect(() => {
+    if (!msg.endsWith("완료")) return;
+    const id = setTimeout(() => say(""), 1800);
+    return () => clearTimeout(id);
+  }, [msg]);
+  function remove(r) {
+    if (confirm(r.id + " " + r.name + " 학생의 모든 미션 점수를 삭제할까요?"))
+      request("delete", undefined, r);
+  }
   if (!data)
     return (
       <main className="login">
@@ -163,26 +167,34 @@ export default function Page() {
                 required
               />
             </label>
-            <button className="primary" disabled={busy}>
-              로그인 <ArrowRight />
+            <button className="primary" disabled={!!busy}>
+              로그인 {busy ? <LoaderCircle className="spin" /> : <ArrowRight />}
             </button>
             <small role="status">{msg}</small>
-            <button
-              type="button"
-              disabled={busy}
-              onClick={() => {
-                set(sample);
-                preview(true);
-                open(blank);
-              }}
-            >
-              체험하기
-            </button>
           </form>
         </section>
       </main>
     );
   const { rows, missions } = data;
+  const visible = rows.filter(
+    (r) =>
+      (filter === "" || r.team === +filter) &&
+      (r.id.includes(q) || r.name.includes(q)),
+  );
+  const trash = (r) => (
+    <button
+      type="button"
+      className="trash"
+      aria-label={r.name + " 삭제"}
+      disabled={!!busy}
+      onClick={(e) => {
+        e.stopPropagation();
+        remove(r);
+      }}
+    >
+      <Trash2 />
+    </button>
+  );
   return (
     <>
       <header>
@@ -192,7 +204,7 @@ export default function Page() {
             {["점수 입력", "점수 관리"].map((t, i) => (
               <button
                 key={t}
-                disabled={busy}
+                disabled={!!busy}
                 className={list === !!i ? "active" : ""}
                 onClick={() => {
                   show(!!i);
@@ -205,7 +217,7 @@ export default function Page() {
           </nav>
           <button
             aria-label="로그아웃"
-            disabled={busy}
+            disabled={!!busy}
             onClick={() => request("logout")}
           >
             <LogOut />
@@ -213,8 +225,7 @@ export default function Page() {
         </div>
       </header>
       <main>
-        {demo && <small>체험 모드 · 새로고침하면 초기화됩니다</small>}
-        <div className="flex items-center justify-between my-6">
+        <div className="flex items-center justify-between my-3 md:my-6">
           <h1>
             {list ? "점수 관리" : row.version ? "점수 수정" : "점수 입력"}
           </h1>
@@ -222,27 +233,32 @@ export default function Page() {
             <div className="flex">
               <button
                 aria-label="새로고침"
-                disabled={busy}
+                disabled={!!busy}
                 onClick={() => request("read")}
               >
-                <RefreshCw />
+                <RefreshCw className={busy ? "spin" : ""} />
               </button>
               <button
                 className="primary"
                 onClick={() => open(blank)}
-                disabled={busy}
+                disabled={!!busy}
               >
                 <Plus />
                 추가
               </button>
             </div>
           ) : (
-            <button disabled={busy} onClick={() => open(blank)}>
+            <button disabled={!!busy} onClick={() => open(blank)}>
               초기화
             </button>
           )}
         </div>
-        {msg && <small role="status">{msg}</small>}
+        {msg && (
+          <small className="toast" role="status">
+            {msg.endsWith("완료") && <Check />}
+            {msg}
+          </small>
+        )}
         {list ? (
           <>
             <div className="grid grid-cols-2 gap-3 mb-5">
@@ -279,11 +295,33 @@ export default function Page() {
                   ))}
                 </select>
               </div>
-              <div className="overflow-auto">
+              <div className="cards md:hidden">
+                {visible.map((r) => (
+                  <div key={r.id}>
+                    <button disabled={!!busy} onClick={() => open(r)}>
+                      <span className={"badge team" + r.team}>
+                        {r.team === 0 ? (
+                          <Rabbit aria-label="토끼팀" />
+                        ) : (
+                          <Turtle aria-label="거북이팀" />
+                        )}
+                      </span>
+                      <span>
+                        {r.name}
+                        <em>{r.id}</em>
+                      </span>
+                      <b>{total(r)}점</b>
+                      <ChevronRight />
+                    </button>
+                    {trash(r)}
+                  </div>
+                ))}
+              </div>
+              <div className="overflow-auto hidden md:block">
                 <table>
                   <thead>
                     <tr>
-                      {["학번", "이름", "팀", ...missions, "합계", ""].map(
+                      {["학번", "이름", "팀", ...missions, "합계", "", ""].map(
                         (t, i) => (
                           <th key={i}>{t}</th>
                         ),
@@ -291,38 +329,33 @@ export default function Page() {
                     </tr>
                   </thead>
                   <tbody>
-                    {rows
-                      .filter(
-                        (r) =>
-                          (filter === "" || r.team === +filter) &&
-                          (r.id.includes(q) || r.name.includes(q)),
-                      )
-                      .map((r) => (
-                        <tr key={r.id} onClick={() => !busy && open(r)}>
-                          <td>{r.id}</td>
-                          <td>{r.name}</td>
-                          <td>{teams[r.team]}</td>
-                          {r.scores.map((s, i) => (
-                            <td key={i}>{s ?? "–"}</td>
-                          ))}
-                          <td>
-                            <b>{total(r)}</b>
-                          </td>
-                          <td>
-                            <button aria-label={r.name + " 수정"}>
-                              <ChevronRight />
-                            </button>
-                          </td>
-                        </tr>
-                      ))}
+                    {visible.map((r) => (
+                      <tr key={r.id} onClick={() => !busy && open(r)}>
+                        <td>{r.id}</td>
+                        <td>{r.name}</td>
+                        <td>{teams[r.team]}</td>
+                        {r.scores.map((s, i) => (
+                          <td key={i}>{s ?? "–"}</td>
+                        ))}
+                        <td>
+                          <b>{total(r)}</b>
+                        </td>
+                        <td>
+                          <button aria-label={r.name + " 수정"}>
+                            <ChevronRight />
+                          </button>
+                        </td>
+                        <td>{trash(r)}</td>
+                      </tr>
+                    ))}
                   </tbody>
                 </table>
               </div>
-              {!rows.length && <small>등록된 점수가 없습니다</small>}
+              {!visible.length && <small>표시할 기록이 없습니다</small>}
             </section>
           </>
         ) : (
-          <section>
+          <section className="entry">
             <form
               onSubmit={(e) => {
                 e.preventDefault();
@@ -330,8 +363,8 @@ export default function Page() {
                 request("save");
               }}
             >
-              <fieldset disabled={busy} className="grid md:grid-cols-2 gap-8">
-                <div className="flex flex-col gap-5">
+              <fieldset disabled={!!busy} className="grid md:grid-cols-2 gap-8">
+                <div className="identity flex flex-col gap-5">
                   <label>
                     학번
                     <input
@@ -404,9 +437,13 @@ export default function Page() {
               </fieldset>
               <footer>
                 개인 합계<b>{total(row).toLocaleString()}점</b>
-                <button className="primary" disabled={busy}>
-                  <Check />
-                  {busy ? "저장 중" : "저장"}
+                <button className="primary" disabled={!!busy}>
+                  {busy ? (
+                    <LoaderCircle className="spin" />
+                  ) : msg === "저장 완료" ? (
+                    <Check />
+                  ) : null}
+                  {busy ? "저장 중" : msg === "저장 완료" ? "완료" : "저장"}
                 </button>
               </footer>
             </form>
