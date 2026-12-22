@@ -9,16 +9,71 @@ export class Problem extends Error {
     this.status = status;
   }
 }
+// Preserve transient-error retries without exposing provider bodies or credentials.
+class ProviderError extends Error {}
+const stages = {
+  status: "연결 확인",
+  init: "기존 기록 등록",
+  merge: "기록 대조",
+  ack: "동기화 완료 기록",
+  settings: "설정 조회",
+  pull: "시트 읽기",
+  apply: "시트 반영",
+};
 async function post(url, body, headers = {}, timeout = 12000) {
-  const r = await fetch(url, {
-    method: "POST",
-    cache: "no-store",
-    headers,
-    body: JSON.stringify(body),
-    signal: AbortSignal.timeout(timeout),
-  });
-  if (!r.ok) throw Error("offline");
-  return r.json();
+  const action = body.p?.action ?? body.bridge;
+  const provider = body.p ? "Supabase" : "Apps Script";
+  const step = provider + " · " + (stages[action] || "요청");
+  let response;
+  try {
+    response = await fetch(url, {
+      method: "POST",
+      cache: "no-store",
+      headers,
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(timeout),
+    });
+  } catch (e) {
+    throw new ProviderError(
+      step + (e.name === "TimeoutError" ? " 시간 초과" : " 연결 실패"),
+    );
+  }
+  if (!response.ok) {
+    const code = await response
+      .json()
+      .then((x) => x?.code)
+      .catch(() => null);
+    const suggestion = body.p
+      ? {
+          23505: "중복된 학번이 있는지 확인하세요.",
+          42501: "Supabase 서버 키와 SQL 실행 권한을 확인하세요.",
+          PGRST202: "db/schema.sql을 실행하고 다시 시도하세요.",
+          57014: "데이터베이스 처리 시간이 초과됐습니다.",
+        }[code]
+      : null;
+    const label = /^(?:PGRST[0-9]{3}|[0-9A-Z]{5})$/.test(code)
+      ? " / " + code
+      : "";
+    throw new ProviderError(
+      step +
+        " 실패 (HTTP " +
+        response.status +
+        label +
+        ") " +
+        (typeof suggestion === "string" ? suggestion : ""),
+    );
+  }
+  try {
+    return await response.json();
+  } catch {
+    throw new ProviderError(
+      step +
+        " 실패 · " +
+        (body.p
+          ? "API URL을 확인하세요."
+          : "Apps Script의 실행 내역과 웹 앱 배포 버전을 확인하세요."),
+    );
+  }
 }
 function checked(result) {
   if (result.conflict)
@@ -38,13 +93,18 @@ async function sql(p) {
     SUPABASE_URL.replace(/\/$/, "") + "/rest/v1/rpc/mission_rpc",
     { p },
     headers,
-    p.action === "merge" ? 15000 : 3500,
+    ["merge", "init"].includes(p.action) ? 15000 : 3500,
   );
   return checked(answer);
 }
 async function gas(bridge, params = {}) {
   const result = checked(
-    await post(SHEET_URL, { key: SHEET_SECRET, bridge, ...params }),
+    await post(
+      SHEET_URL,
+      { key: SHEET_SECRET, bridge, ...params },
+      {},
+      ["pull", "apply"].includes(bridge) ? 20000 : 12000,
+    ),
   );
   if (result.protocol !== 2)
     throw new Problem("Apps Script 새 버전을 배포하세요.", 409);
@@ -61,6 +121,38 @@ async function retry(call, n = 2) {
     }
   }
 }
+function validateImport(delta) {
+  if (!Array.isArray(delta.rows) || delta.missions?.length !== 3)
+    throw new Problem(
+      "시트 읽기 실패 · 최신 Sheet.gs로 재배포하고 미션 3개를 확인하세요.",
+      409,
+    );
+  const ids = new Set();
+  for (const r of delta.rows) {
+    if (ids.has(r.id))
+      throw new Problem(
+        "중복 학번이 있습니다. 점수 탭의 A열을 확인하세요.",
+        409,
+      );
+    ids.add(r.id);
+    if (
+      !/^\d{1,12}$/.test(r.id) ||
+      ![0, 1].includes(r.team) ||
+      typeof r.name !== "string" ||
+      !/^\p{L}/u.test(r.name) ||
+      !Array.isArray(r.scores) ||
+      r.scores.length !== 3 ||
+      !r.scores.every((s) => s === null || Number.isSafeInteger(s)) ||
+      !Number.isSafeInteger(r.version) ||
+      r.version < 1
+    )
+      throw new Problem(
+        "시트의 학번, 이름, 팀, 점수와 버전을 확인하세요.",
+        409,
+      );
+  }
+}
+
 export async function sync({
   prefs,
   force = false,
@@ -77,21 +169,7 @@ export async function sync({
       if (delta.rev)
         throw new Problem("다른 데이터베이스에 연결된 시트입니다.", 409);
       if (scheduled) return { skipped: true };
-      if (
-        !delta.rows.every(
-          (r) =>
-            /^\d{1,12}$/.test(r.id) &&
-            [0, 1].includes(r.team) &&
-            typeof r.name === "string" &&
-            /^\p{L}/u.test(r.name) &&
-            r.scores.every((s) => s === null || Number.isSafeInteger(s)) &&
-            r.version > 0,
-        )
-      )
-        throw new Problem(
-          "시트의 학번, 이름, 팀, 점수와 버전을 확인하세요.",
-          409,
-        );
+      validateImport(delta);
       await sql({
         action: "init",
         missions: delta.missions,
@@ -159,8 +237,14 @@ async function test(enabled, call) {
     if (!r.ok && !r.missions) throw Error();
     const ms = Date.now() - start;
     return { ms, state: ms > 2500 ? "느림" : "정상" };
-  } catch {
-    return { state: "연결 실패" };
+  } catch (e) {
+    return {
+      state: "연결 실패",
+      detail:
+        e instanceof ProviderError || e instanceof Problem
+          ? e.message
+          : undefined,
+    };
   }
 }
 async function legacy(e) {
@@ -190,13 +274,28 @@ async function legacy(e) {
   return { ...d, legacy: true, prefs: defaults, dual: false };
 }
 export async function run(e) {
+  try {
+    return await route(e);
+  } catch (err) {
+    if (err instanceof ProviderError) throw new Problem(err.message);
+    throw err;
+  }
+}
+async function route(e) {
   const { action } = e;
   if (action === "test") {
     const [supa, apps] = await Promise.all([
-      test(dual, () => sql({ action: "ping" })),
-      test(SHEET_URL, () =>
-        post(SHEET_URL, { key: SHEET_SECRET, bridge: "ping" }),
-      ),
+      test(dual, async () => {
+        await sql({ action: "status" });
+        return { ok: true };
+      }),
+      test(SHEET_URL, async () => {
+        if (!dual)
+          return post(SHEET_URL, { key: SHEET_SECRET, bridge: "ping" });
+        const delta = await gas("pull", { seed: true });
+        validateImport(delta);
+        return { ok: true };
+      }),
     ]);
     return { supa, apps };
   }

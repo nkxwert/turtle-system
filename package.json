@@ -7,7 +7,7 @@
     "build": "next build --webpack",
     "start": "next start",
     "dev": "next dev --webpack",
-    "test": "node tests/integration.mjs"
+    "test": "node tests/integration.mjs && node tests/import.mjs"
   },
   "keywords": [],
   "author": "",

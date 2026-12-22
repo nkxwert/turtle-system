@@ -40,7 +40,7 @@ export default function Preferences({
     <div className="prefline">
       <span>{name}</span>
       <span className={checks?.[k].state === "정상" ? "good" : ""}>
-        {checks?.[k].state || "—"}{" "}
+        {checks?.[k].detail || checks?.[k].state || "—"}{" "}
         {checks?.[k].ms != null && checks[k].ms + " ms"}
       </span>
     </div>
