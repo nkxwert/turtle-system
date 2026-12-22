@@ -17,6 +17,95 @@ const time = (value) =>
         second: "2-digit",
       })
     : "—";
+function RoundReview({ review, request, summary, busy }) {
+  const [source, choose] = useState(null);
+  const section = useRef(null);
+  useEffect(() => {
+    section.current.scrollIntoView({ block: "start" });
+  }, [review]);
+  const labels = { sheet: "시트", supa: "Supabase" };
+  return (
+    <section className="issue" ref={section} aria-label="현재 회차 선택">
+      <strong>현재 회차 선택</strong>
+      <p>한쪽 기록만 사용하고 다른 쪽은 별도로 보관합니다.</p>
+      {["sheet", "supa"].map((key) => {
+        const { rows, missions } = review.rounds[key];
+        const totals = [0, 0];
+        for (const r of rows)
+          totals[r.team] += r.scores.reduce((s, v) => s + Number(v), 0);
+        return (
+          <details key={key} className="my-3">
+            <summary className="cursor-pointer">
+              <b>
+                {labels[key]} · {rows.length}명
+              </b>
+              <p>
+                토끼 {totals[0]}점 · 거북이 {totals[1]}점
+              </p>
+            </summary>
+            <p>{missions.join(" / ")}</p>
+            <div className="max-h-48 overflow-auto">
+              {rows.map((r) => (
+                <p key={r.id}>
+                  {r.id} · {summary(r)}
+                </p>
+              ))}
+            </div>
+          </details>
+        );
+      })}
+      {review.needsUpgrade ? (
+        <p>
+          Supabase SQL Editor에서{" "}
+          <a
+            className="underline"
+            href="https://github.com/nkxwert/turtle-system/blob/main/db/schema.sql"
+            target="_blank"
+            rel="noopener noreferrer"
+          >
+            최신 db/schema.sql
+          </a>
+          을 실행한 뒤 다시 동기화하세요.
+        </p>
+      ) : (
+        <>
+          <div className="pair">
+            {Object.entries(labels).map(([key, label]) => (
+              <button
+                key={key}
+                aria-pressed={source === key}
+                onClick={() => choose(key)}
+              >
+                {label} 사용
+              </button>
+            ))}
+          </div>
+          <button
+            className="primary"
+            disabled={!source}
+            onClick={() => {
+              if (
+                confirm(
+                  labels[source] +
+                    " 기록 " +
+                    review.rounds[source].rows.length +
+                    "명을 현재 회차로 사용할까요? " +
+                    (source === "sheet"
+                      ? "기존 Supabase 기록은 DB에 보관합니다."
+                      : "기존 시트 기록은 아래 회차에 보관합니다."),
+                )
+              )
+                request("sync", { approval: { token: review.token, source } });
+            }}
+          >
+            {busy === "sync" && <LoaderCircle className="spin" />}회차 연결
+          </button>
+        </>
+      )}
+    </section>
+  );
+}
+
 function ConnectionReview({ review, request, summary, busy }) {
   const [choices, select] = useState({});
   const { token, additions, conflicts, dbOnly } = review;
@@ -142,7 +231,13 @@ export default function Preferences({
       </div>
       {msg && <small role="status">{msg}</small>}
       <fieldset disabled={!!busy}>
-        {review && (
+        {review?.rounds && (
+          <RoundReview
+            key={review.token}
+            {...{ review, request, summary, busy }}
+          />
+        )}
+        {review && !review.rounds && (
           <ConnectionReview
             key={review.token}
             {...{ review, request, summary, busy }}

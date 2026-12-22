@@ -9,6 +9,10 @@ create table if not exists mission.board(
  prefs jsonb not null default '{"mode":"supa","auto":true,"sync":true,"minutes":5}',
  checked_at timestamptz, synced_at timestamptz, failed boolean default false
 );
+alter table mission.board add column if not exists alignment text;
+create table if not exists mission.archived_rounds(
+ round bigint primary key, missions jsonb not null, archived_at timestamptz not null default now()
+);
 create table if not exists mission.students(
  round bigint, id text, entry jsonb not null, primary key(round,id)
 );
@@ -54,7 +58,8 @@ create or replace function public.mission_rpc(p jsonb) returns jsonb
 language plpgsql security definer set search_path=mission,pg_temp as $$
 declare
  a text:=p->>'action'; b board%rowtype; x jsonb; old jsonb; result jsonb:='{}';
- changes boolean:=a in ('save','delete','merge','ack','failure','reset','resolve','init');
+ sheet_round bigint; target bigint;
+ changes boolean:=a in ('align','save','delete','merge','ack','failure','reset','resolve','init');
 begin
  if a='checked' then update board set checked_at=date_trunc('minute',now()) where singleton = true;return '{"ok":true}'; end if;
  -- Exercise the same save and merge paths, rolling back the subtransaction
@@ -91,6 +96,34 @@ begin
  if a in ('save','delete') then
    if a='save' and p->'row'->'missions' is distinct from b.missions then return '{"conflict":true}'; end if;
    return apply_event(p,false);
+ elsif a='align' then
+   -- Called only after reviewing both active rounds. Lock and recheck
+   -- the revision before making the chosen roster current.
+   if p->>'sheetUrl' is distinct from b.link then return '{"wrongSheet":true}'; end if;
+   sheet_round=(p->>'sheetRound')::bigint;
+   if b.rev is distinct from (p->>'rev')::bigint
+      or b.round is distinct from (p->>'round')::bigint
+      or sheet_round is null or sheet_round=b.round or sheet_round<0
+      or coalesce(p->>'source','') not in ('supa','sheet')
+      or coalesce(p->>'seed','') !~ '^[a-f0-9]{64}$'
+      or exists(select from conflicts) then return '{"conflict":true}'; end if;
+   -- The sheet bridge accepts only forward transitions. Reuse a newer
+   -- sheet ID when importing it, otherwise allocate a fresh round.
+   target=greatest(sheet_round,b.round)+1;
+   if p->>'source'='sheet' and sheet_round>b.round then target=sheet_round; end if;
+   if exists(select from students where round>=target) then return '{"conflict":true}'; end if;
+   if p->>'source'='sheet' then
+     if jsonb_typeof(p->'rows') is distinct from 'array'
+       or jsonb_array_length(p->'missions') is distinct from 3 then return '{"conflict":true}'; end if;
+     insert into students select target,t->>'id',t from jsonb_array_elements(p->'rows') t;
+   else
+     insert into students select target,id,entry from students where round=b.round;
+   end if;
+   insert into archived_rounds(round,missions) values (b.round,b.missions);
+   update board set round=target,rev=rev+1,alignment=p->>'seed',
+     missions=case when p->>'source'='sheet' then p->'missions' else b.missions end
+     where singleton=true;
+   result='{"aligned":true}';
  elsif a='merge' then
    if p->>'sheetUrl' is distinct from b.link then return '{"wrongSheet":true}'; end if;
    for x in select * from jsonb_array_elements(p->'events') loop
@@ -112,7 +145,7 @@ begin
    end if;
    delete from conflicts where op=(p->>'op')::uuid;
  elsif a='ack' then
-   update board set synced=(p->>'rev')::bigint,synced_at=now(),failed=false where synced<=(p->>'rev')::bigint and singleton = true;
+   update board set synced=(p->>'rev')::bigint,synced_at=now(),failed=false,alignment=null where synced<=(p->>'rev')::bigint and singleton = true;
    return '{"ok":true}';
  elsif a='failure' then
    update board set failed=true where singleton = true;
@@ -132,7 +165,8 @@ begin
  if a='lookup' then
    return result||jsonb_build_object('student',(select entry from students where round=b.round and id=p->>'id'));
  end if;
- if a in ('list','reset') or (a='merge' and (b.rev<>b.synced or p->>'snapshot'='true')) then
+ if a='merge' then result=result||jsonb_build_object('alignment',b.alignment); end if;
+ if a in ('list','reset','align') or (a='merge' and (b.rev<>b.synced or p->>'snapshot'='true')) then
    result=result||jsonb_build_object('rows',coalesce((select jsonb_agg(entry order by id) from students where round=b.round),'[]'::jsonb));
  end if;
  if a='settings' then

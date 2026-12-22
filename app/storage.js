@@ -19,6 +19,7 @@ const stages = {
   reset: "전체 초기화",
   init: "기존 기록 등록",
   merge: "기록 대조",
+  align: "회차 연결",
   ack: "동기화 완료 기록",
   settings: "설정 조회",
   pull: "시트 읽기",
@@ -98,7 +99,7 @@ async function sql(p) {
     SUPABASE_URL.replace(/\/$/, "") + "/rest/v1/rpc/mission_rpc",
     { p },
     headers,
-    ["merge", "init"].includes(p.action) ? 15000 : 3500,
+    ["merge", "init", "align"].includes(p.action) ? 15000 : 3500,
   );
   return checked(answer);
 }
@@ -158,14 +159,76 @@ function validateImport(delta) {
   }
 }
 
+function fingerprint(data) {
+  return createHash("sha256").update(JSON.stringify(data)).digest("hex");
+}
+
+// A legacy sheet's ID is not a chronological round number. Never combine
+// scores from distinct rounds, including when student IDs are identical.
+async function alignRounds(existing, delta, approval) {
+  if (existing.conflictCount || delta.events.length)
+    throw new Problem(
+      "충돌 또는 비상 기록이 남아 있어 회차를 변경할 수 없습니다.",
+      409,
+    );
+  if (
+    ![existing.round, delta.round].every(
+      (x) => Number.isSafeInteger(x) && x >= 0 && x < Number.MAX_SAFE_INTEGER,
+    )
+  )
+    throw new Problem("회차 정보를 확인하세요.", 409);
+  const seed = fingerprint(delta);
+  // A failed network call after the DB commit can resume the sheet write.
+  if (existing.alignment === seed) return existing;
+  const token = fingerprint([
+    "round",
+    seed,
+    existing.round,
+    existing.rev,
+    existing.missions,
+    existing.rows,
+  ]);
+  if (
+    approval?.token !== token ||
+    !["supa", "sheet"].includes(approval?.source)
+  ) {
+    const err = new Problem(
+      approval
+        ? "기록이 변경됐습니다. 다시 확인하세요."
+        : "회차가 다릅니다. 현재 사용할 기록을 선택하세요.",
+      409,
+    );
+    const describe = ({ rows, missions }) => ({ rows, missions });
+    err.review = {
+      token,
+      needsUpgrade: !("alignment" in existing),
+      rounds: { supa: describe(existing), sheet: describe(delta) },
+    };
+    throw err;
+  }
+  const next = await sql({
+    action: "align",
+    source: approval.source,
+    seed,
+    sheetUrl: delta.sheetUrl,
+    rev: existing.rev,
+    round: existing.round,
+    sheetRound: delta.round,
+    ...(approval.source === "sheet"
+      ? { rows: delta.rows, missions: delta.missions }
+      : {}),
+  });
+  if (!next.aligned)
+    throw new Problem(
+      "회차 연결을 위해 Supabase SQL Editor에서 최신 db/schema.sql을 한 번 실행하세요.",
+      409,
+    );
+  return next;
+}
+
 // The sheet has no replica marker. Only compare the current round and never
 // infer which score wins from the version (DB versions are random).
 function connectionPlan(existing, delta, approval) {
-  if (existing.round !== delta.round)
-    throw new Problem(
-      "회차가 다릅니다. 시트와 Supabase의 현재 회차를 확인하세요. 이전 회차는 합치지 않았습니다.",
-      409,
-    );
   if (JSON.stringify(existing.missions) !== JSON.stringify(delta.missions))
     throw new Problem(
       "미션이 다릅니다. 점수 탭 D1~F1의 이름과 순서를 확인하세요. Supabase 기준 · " +
@@ -196,9 +259,7 @@ function connectionPlan(existing, delta, approval) {
       );
     return [];
   }
-  const token = createHash("sha256")
-    .update(JSON.stringify([delta, existing.rev, existing.rows]))
-    .digest("hex");
+  const token = fingerprint([delta, existing.rev, existing.rows]);
   if (
     approval?.token !== token ||
     conflicts.some(
@@ -291,8 +352,12 @@ export async function sync({
         events: [],
         sheetUrl: delta.sheetUrl,
       });
-      imports = connectionPlan(existing, delta, approval);
-      compared = existing;
+      if (existing.round !== delta.round) {
+        compared = await alignRounds(existing, delta, approval);
+      } else {
+        imports = connectionPlan(existing, delta, approval);
+        compared = existing;
+      }
     }
     let snapshot = await sql({
       action: "merge",
