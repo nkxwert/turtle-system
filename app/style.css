@@ -576,3 +576,20 @@ dialog .exit,
 .issue p {
   overflow-wrap: anywhere;
 }
+.reset-check label {
+  display: block;
+  margin: 18px 0 10px;
+}
+.reset-check strong {
+  display: inline;
+  color: #b32626;
+  font-size: inherit;
+}
+.reset-check .pair button:last-child {
+  background: #b32626;
+  color: white;
+}
+.reset-check .pair button:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}

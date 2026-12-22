@@ -24,8 +24,18 @@ export async function POST(req) {
   if (!password || !url || !key)
     return error(503, "관리자 및 시트 설정이 필요합니다.");
   try {
-    const { action, pin, row, round, id, op, prefs, version, choice } =
-      await req.json();
+    const {
+      action,
+      pin,
+      row,
+      round,
+      id,
+      op,
+      prefs,
+      version,
+      choice,
+      confirmation,
+    } = await req.json();
     if (action === "logout") {
       const r = NextResponse.json({});
       r.cookies.delete("admin");
@@ -36,6 +46,8 @@ export async function POST(req) {
     } else if (!validSession(req.cookies.get("admin")?.value))
       return error(401, "다시 로그인하세요.");
     const reset = action === "reset";
+    if (reset && confirmation !== "초기화")
+      return error(400, "확인 문구를 정확히 입력하세요.");
     if (reset && !Number.isSafeInteger(round))
       return error(400, "Apps Script를 업데이트하고 새로고침하세요.");
     const deleting = action === "delete";

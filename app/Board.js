@@ -38,6 +38,43 @@ function Logo() {
   );
 }
 
+function ResetCheck({ cancel, submit }) {
+  const dialog = useRef(null);
+  const [word, typeWord] = useState("");
+  useEffect(() => {
+    dialog.current.showModal();
+  }, []);
+  return (
+    <dialog
+      ref={dialog}
+      aria-labelledby="reset-title"
+      onCancel={cancel}
+      className="reset-check"
+    >
+      <h1 id="reset-title">전체 초기화</h1>
+      <label>
+        확인을 위해 <strong>초기화</strong>를 입력하세요.
+        <input
+          autoComplete="off"
+          value={word}
+          onChange={(e) => typeWord(e.target.value)}
+        />
+      </label>
+      <div className="pair">
+        <button onClick={cancel}>취소</button>
+        <button
+          disabled={word !== "초기화"}
+          onClick={() => {
+            if (word === "초기화") submit(word);
+          }}
+        >
+          초기화 실행
+        </button>
+      </div>
+    </dialog>
+  );
+}
+
 export default function Board({ signedIn }) {
   const [data, set] = useState(null),
     [busy, wait] = useState(signedIn ? "read" : false),
@@ -54,6 +91,7 @@ export default function Board({ signedIn }) {
     [last, savedAt] = useState(null);
   const [lookup, find] = useState(false);
   const active = useRef(false);
+  const [resetRound, confirmRound] = useState(null);
   const sheetOnly = data?.legacy;
   const patch = (x) => {
     say("");
@@ -315,7 +353,16 @@ export default function Board({ signedIn }) {
     };
   }, [row.id, lookup, busy, list, restoring, data?.round, sheetOnly]);
   useEffect(() => {
-    if (!list || !data || sheetOnly || settings || busy || offline) return;
+    if (
+      resetRound !== null ||
+      !list ||
+      !data ||
+      sheetOnly ||
+      settings ||
+      busy ||
+      offline
+    )
+      return;
     let stop = false,
       timer;
     async function refresh() {
@@ -347,7 +394,7 @@ export default function Board({ signedIn }) {
       stop = true;
       clearTimeout(timer);
     };
-  }, [list, busy, settings, offline, sheetOnly, data?.round]);
+  }, [list, busy, settings, offline, sheetOnly, data?.round, resetRound]);
   useEffect(() => {
     if (!msg.endsWith("완료")) return;
     const id = setTimeout(() => say(""), 1800);
@@ -670,7 +717,7 @@ export default function Board({ signedIn }) {
                     "현재 기록은 번호가 붙은 별도 시트에 보관됩니다.\n전체 학생과 팀 점수를 초기화할까요?",
                   )
                 )
-                  request("reset");
+                  confirmRound(data.round);
               }}
             >
               {busy === "reset" ? (
@@ -680,6 +727,22 @@ export default function Board({ signedIn }) {
               )}
               전체 초기화
             </button>
+            {resetRound !== null && (
+              <ResetCheck
+                cancel={() => confirmRound(null)}
+                submit={(confirmation) => {
+                  confirmRound(null);
+                  if (
+                    resetRound === data.round &&
+                    !busy &&
+                    !pending &&
+                    !data.emergency &&
+                    !data.conflictCount
+                  )
+                    request("reset", { confirmation, round: resetRound });
+                }}
+              />
+            )}
           </>
         ) : (
           <section className="entry">
