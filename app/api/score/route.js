@@ -35,6 +35,7 @@ export async function POST(req) {
       version,
       choice,
       confirmation,
+      approval,
     } = await req.json();
     if (action === "logout") {
       const r = NextResponse.json({});
@@ -118,6 +119,7 @@ export async function POST(req) {
       return error(400, "설정을 확인하세요.");
     const data = await run({
       action: action === "login" ? "read" : action,
+      approval: action === "sync" ? approval : undefined,
       recover: req.cookies.get("recover")?.value === "1",
       id,
       round,
@@ -173,6 +175,11 @@ export async function POST(req) {
     }
     return r;
   } catch (e) {
+    if (e instanceof Problem && e.review)
+      return NextResponse.json(
+        { message: e.message, review: e.review },
+        { status: e.status, headers: { "Cache-Control": "no-store" } },
+      );
     if (e instanceof Problem) return error(e.status, e.message);
     return error(503, "저장소 연결을 확인하세요.");
   }

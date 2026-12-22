@@ -84,6 +84,7 @@ export default function Board({ signedIn }) {
     [msg, say] = useState("");
   const [q, search] = useState(""),
     [filter, select] = useState("");
+  const [review, setReview] = useState(null);
   const [settings, panel] = useState(false),
     [checks, report] = useState(null),
     [offline, network] = useState(false);
@@ -105,6 +106,7 @@ export default function Board({ signedIn }) {
   }
   function clear() {
     restore(false);
+    setReview(null);
     panel(false);
     set(null);
     open(blank);
@@ -129,7 +131,10 @@ export default function Board({ signedIn }) {
     });
     const result = await res.json();
     if (!res.ok)
-      throw Object.assign(new Error(result.message), { status: res.status });
+      throw Object.assign(new Error(result.message), {
+        status: res.status,
+        review: result.review,
+      });
     return result;
   }
   async function request(action, arg, target) {
@@ -186,6 +191,7 @@ export default function Board({ signedIn }) {
         return;
       }
       if (["sync", "resolve", "configure", "settings"].includes(action)) {
+        setReview(null);
         set((prev) => ({
           ...prev,
           ...result,
@@ -272,6 +278,11 @@ export default function Board({ signedIn }) {
         if (writing || action === "retry") storePending(null);
       }
       if (action === "sync" || action === "configure" || action === "resolve") {
+        setReview(err.review ?? null);
+        if (err.review) {
+          say(err.message);
+          return;
+        }
         try {
           const meta = await api({ action: "settings" });
           set((prev) =>
@@ -520,9 +531,10 @@ export default function Board({ signedIn }) {
       <main>
         {settings && data && (
           <Preferences
-            {...{ data, request, busy, msg, checks, last, pending }}
+            {...{ data, request, busy, msg, checks, last, pending, review }}
             close={() => {
               if (!busy) {
+                setReview(null);
                 panel(false);
                 say("");
               }

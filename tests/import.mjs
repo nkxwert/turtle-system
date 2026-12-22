@@ -64,7 +64,9 @@ sheet.values[1][1] = "변경";
 await assert.rejects(configure(), /기록이 달라/);
 assert.equal(sheet.values[1][1], "변경");
 sheet.values[1][1] = "학생가";
+sheet.values[1][7] = 5555;
 await configure();
+assert.equal(sheet.values.find((r) => r[0] === "004")[7], 1234);
 const schema = readFileSync("db/schema.sql", "utf8");
 for (const m of schema.matchAll(
   /\b(?:update\s+board\s+set|delete\s+from\s+\w+)[^;]+;/gi,

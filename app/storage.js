@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID, randomInt } from "node:crypto";
 const { SHEET_URL, SHEET_SECRET, SUPABASE_URL, SUPABASE_SECRET_KEY } =
   process.env;
 export const dual = !!(SUPABASE_URL && SUPABASE_SECRET_KEY);
@@ -158,7 +158,90 @@ function validateImport(delta) {
   }
 }
 
+// The sheet has no replica marker. Only compare the current round and never
+// infer which score wins from the version (DB versions are random).
+function connectionPlan(existing, delta, approval) {
+  if (existing.round !== delta.round)
+    throw new Problem(
+      "회차가 다릅니다. 시트와 Supabase의 현재 회차를 확인하세요. 이전 회차는 합치지 않았습니다.",
+      409,
+    );
+  if (JSON.stringify(existing.missions) !== JSON.stringify(delta.missions))
+    throw new Problem(
+      "미션이 다릅니다. 점수 탭 D1~F1의 이름과 순서를 확인하세요. Supabase 기준 · " +
+        existing.missions.join(" / "),
+      409,
+    );
+  if (existing.conflictCount)
+    throw new Problem("설정에서 충돌 기록을 먼저 확인하세요.", 409);
+
+  const db = new Map(existing.rows.map((r) => [r.id, r]));
+  const additions = [],
+    conflicts = [];
+  for (const sheet of delta.rows) {
+    const current = db.get(sheet.id);
+    if (!current) additions.push(sheet);
+    else if (
+      current.name !== sheet.name ||
+      current.team !== sheet.team ||
+      JSON.stringify(current.scores) !== JSON.stringify(sheet.scores)
+    )
+      conflicts.push({ sheet, current });
+  }
+  if (!conflicts.length && !additions.length) {
+    if (approval)
+      throw new Problem(
+        "기록이 변경됐습니다. 지금 동기화를 다시 누르세요.",
+        409,
+      );
+    return [];
+  }
+  const token = createHash("sha256")
+    .update(JSON.stringify([delta, existing.rev, existing.rows]))
+    .digest("hex");
+  if (
+    approval?.token !== token ||
+    conflicts.some(
+      ({ sheet }) => !["supa", "sheet"].includes(approval?.choices?.[sheet.id]),
+    )
+  ) {
+    const err = new Problem(
+      approval
+        ? "기록이 변경됐습니다. 다시 확인하세요."
+        : "시트와 Supabase 기록이 달라 확인이 필요합니다.",
+      409,
+    );
+    err.review = {
+      token,
+      additions,
+      conflicts,
+      dbOnly: existing.rows.length + additions.length - delta.rows.length,
+    };
+    throw err;
+  }
+  if (delta.events.length)
+    throw new Problem(
+      "처리하지 않은 비상 기록이 있습니다. 비상 기록 탭을 확인하세요.",
+      409,
+    );
+  const selected = conflicts
+    .filter(({ sheet }) => approval.choices[sheet.id] === "sheet")
+    .map((x) => x.sheet);
+  return [...additions, ...selected].map((sheet) => ({
+    action: "save",
+    round: existing.round,
+    op: randomUUID(),
+    stamp: randomInt(1, 2 ** 47),
+    row: {
+      ...sheet,
+      version: db.get(sheet.id)?.version ?? 0,
+      missions: existing.missions,
+    },
+  }));
+}
+
 export async function sync({
+  approval,
   prefs,
   force = false,
   round,
@@ -169,9 +252,13 @@ export async function sync({
   if (scheduled && (state.uninitialized || !state.due))
     return { skipped: true };
   try {
-    let delta = await gas("pull", { seed: !!state.uninitialized });
-    if (!delta.rev && !state.uninitialized)
-      delta = await gas("pull", { seed: true });
+    let delta = await gas("pull", { seed: !state.lastSync });
+    if (!delta.rev && !delta.rows) delta = await gas("pull", { seed: true });
+    if (approval && (delta.rev || state.uninitialized))
+      throw new Problem(
+        "연결 상태가 바뀌었습니다. 지금 동기화를 다시 누르세요.",
+        409,
+      );
     if (!delta.rev) validateImport(delta);
     if (state.uninitialized) {
       if (delta.rev)
@@ -195,6 +282,8 @@ export async function sync({
       return { skipped: true };
     }
     // A previous connection may have stopped after init, before the first sheet acknowledgement.
+    let imports = [];
+    let compared;
     if (!delta.rev) {
       const existing = await sql({
         action: "merge",
@@ -202,25 +291,8 @@ export async function sync({
         events: [],
         sheetUrl: delta.sheetUrl,
       });
-      const byId = new Map(existing.rows.map((r) => [r.id, r]));
-      if (
-        existing.round !== delta.round ||
-        JSON.stringify(existing.missions) !== JSON.stringify(delta.missions) ||
-        delta.rows.some((r) => {
-          const saved = byId.get(r.id);
-          return (
-            !saved ||
-            saved.name !== r.name ||
-            saved.team !== r.team ||
-            saved.version !== r.version ||
-            JSON.stringify(saved.scores) !== JSON.stringify(r.scores)
-          );
-        })
-      )
-        throw new Problem(
-          "시트와 Supabase 기록이 달라 연결을 중단했습니다. 양쪽 기록을 확인하세요.",
-          409,
-        );
+      imports = connectionPlan(existing, delta, approval);
+      compared = existing;
     }
     let snapshot = await sql({
       action: "merge",
@@ -230,12 +302,26 @@ export async function sync({
         delta.events.length ||
         delta.rev !== state.rev
       ),
-      events: delta.events,
+      events: [...delta.events, ...imports],
       prefs,
       sheetUrl: delta.sheetUrl,
     });
     if (snapshot.conflictCount)
       throw new Problem("설정에서 충돌 기록을 확인하세요.", 409);
+    if (compared && !delta.events.length) {
+      // Another writer may have changed a DB score after the comparison.
+      const expected = new Map(compared.rows.map((r) => [r.id, r.version]));
+      for (const e of imports) expected.set(e.row.id, e.stamp);
+      if (
+        snapshot.round !== compared.round ||
+        expected.size !== snapshot.rows.length ||
+        snapshot.rows.some((r) => expected.get(r.id) !== r.version)
+      )
+        throw new Problem(
+          "대조 중 기록이 바뀌었습니다. 지금 동기화를 다시 누르세요.",
+          409,
+        );
+    }
     const apply = async () => {
       const { rows, missions, round, rev, prefs } = snapshot;
       await gas("apply", {
@@ -360,6 +446,7 @@ async function route(e) {
     )
       await sync({
         prefs: e.prefs,
+        approval: action === "sync" ? e.approval : undefined,
         force: true,
         round: e.round,
         reset: action === "reset",
@@ -454,7 +541,17 @@ async function route(e) {
       return { ...(await gas(action, { event: e })), dual: true };
     } catch (err) {
       if (err.message !== "먼저 Supabase 연결을 완료하세요.") throw err;
-      await sync({ force: true });
+      try {
+        await sync({ force: true });
+      } catch (error) {
+        if (action !== "read" || !error.review) throw error;
+        // Allow an admin to sign in and finish reconnecting in settings.
+        return {
+          ...(await sql({ action: "settings" })),
+          dual: true,
+          syncFailed: true,
+        };
+      }
       return { ...(await gas(action, { event: e })), dual: true };
     }
   }

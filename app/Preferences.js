@@ -17,7 +17,68 @@ const time = (value) =>
         second: "2-digit",
       })
     : "—";
+function ConnectionReview({ review, request, summary, busy }) {
+  const [choices, select] = useState({});
+  const { token, additions, conflicts, dbOnly } = review;
+  const section = useRef(null);
+  useEffect(() => {
+    section.current.scrollIntoView({ block: "start" });
+  }, [review]);
+  const complete = conflicts.every(({ sheet }) => choices[sheet.id]);
+  return (
+    <section className="issue" ref={section} aria-label="연결 기록 확인">
+      <strong>연결 기록 확인</strong>
+      {dbOnly > 0 && <p>Supabase에만 있는 {dbOnly}명은 유지됩니다.</p>}
+      {additions.length > 0 && (
+        <details>
+          <summary>시트에서 {additions.length}명 추가</summary>
+          {additions.map((r) => (
+            <p key={r.id}>
+              {r.id} · {summary(r)}
+            </p>
+          ))}
+        </details>
+      )}
+      {conflicts.length > 0 && <p>학번마다 남길 기록을 선택하세요.</p>}
+      {conflicts.map(({ sheet, current }) => (
+        <div key={sheet.id} className="my-3">
+          <b>학번 {sheet.id}</b>
+          <p>시트 · {summary(sheet)}</p>
+          <p>Supabase · {summary(current)}</p>
+          <div className="pair">
+            {["sheet", "supa"].map((source) => (
+              <button
+                key={source}
+                aria-pressed={choices[sheet.id] === source}
+                onClick={() => select({ ...choices, [sheet.id]: source })}
+              >
+                {source === "sheet" ? "시트" : "Supabase"}
+              </button>
+            ))}
+          </div>
+        </div>
+      ))}
+      <button
+        className="primary"
+        disabled={!complete}
+        onClick={() => {
+          if (
+            confirm(
+              "두 저장소에 반영할까요?" +
+                (conflicts.length ? " 선택하지 않은 기록은 교체됩니다." : ""),
+            )
+          )
+            request("sync", { approval: { token, choices } });
+        }}
+      >
+        {busy === "sync" && <LoaderCircle className="spin" />}확인 후 연결
+      </button>
+    </section>
+  );
+}
+
 export default function Preferences({
+  review,
   data,
   close,
   request,
@@ -81,6 +142,12 @@ export default function Preferences({
       </div>
       {msg && <small role="status">{msg}</small>}
       <fieldset disabled={!!busy}>
+        {review && (
+          <ConnectionReview
+            key={review.token}
+            {...{ review, request, summary, busy }}
+          />
+        )}
         <h2>저장소</h2>
         <div className="pair">
           {["supa", "apps"].map((key, i) => (
