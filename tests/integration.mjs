@@ -148,4 +148,19 @@ await run({ action: "reset", round: fresh });
 assert.equal(history[0][8], "3번");
 assert.equal((await list()).rows.length, 0);
 assert.equal(JSON.stringify(history.slice(5)), archive);
+const round = (await read()).round;
+const writes = await Promise.allSettled(
+  Array.from({ length: 20 }, () => run(save(row, round))),
+);
+assert.equal(writes.filter((w) => w.status === "fulfilled").length, 1);
+assert.equal(writes.filter((w) => w.reason?.status === 409).length, 19);
+assert.deepEqual((await list()).totals, [10, 0]);
+await sync({ force: true });
+gasDown = true;
+await assert.rejects(sync({ force: true }));
+gasDown = false;
+assert((await read()).syncFailed);
+await sync({ scheduled: true });
+assert.equal((await read()).syncFailed, false);
+console.log("competing saves and scheduled recovery passed");
 await db.close();

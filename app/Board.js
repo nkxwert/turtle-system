@@ -243,7 +243,8 @@ export default function Board({ signedIn }) {
             result.rows?.find((student) => student.id === draft.id) ?? draft,
         );
         restore(false);
-        if (!result.legacy && row.id) find(true);
+        if (result.legacy) find(false);
+        else if (row.id) find(true);
       }
       const changed = data && result.round !== data.round;
       if (action === "reset" || changed) {

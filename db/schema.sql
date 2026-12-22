@@ -1,4 +1,4 @@
--- Run once in the Supabase SQL editor. No browser role can read these tables.
+-- Safe to re-run in the Supabase SQL editor. Existing records and settings are preserved.
 begin;
 create schema if not exists mission;
 revoke all on schema mission from public,anon,authenticated;
@@ -46,7 +46,7 @@ begin
    answer=jsonb_build_object('saved',r);
  end if;
  insert into receipts(op,result) values(token,answer);
- update board set rev=rev+1;
+ update board set rev=rev+1 where singleton = true;
  return answer;
 end $$;
 
@@ -56,7 +56,25 @@ declare
  a text:=p->>'action'; b board%rowtype; x jsonb; old jsonb; result jsonb:='{}';
  changes boolean:=a in ('save','delete','merge','ack','failure','reset','resolve','init');
 begin
- if a='checked' then update board set checked_at=date_trunc('minute',now());return '{"ok":true}'; end if;
+ if a='checked' then update board set checked_at=date_trunc('minute',now()) where singleton = true;return '{"ok":true}'; end if;
+ -- Exercise the same save and merge paths, rolling back the subtransaction
+ -- even on success. The synthetic ID cannot match a numeric student ID.
+ if a='probe' then
+   begin
+     select * into b from board where singleton = true for update;
+     if not found then
+       insert into board(round,missions,link) values(0,'["1","2","3"]','probe') returning * into b;
+     end if;
+     x=apply_event(jsonb_build_object('action','save','round',b.round,'op',gen_random_uuid(),
+         'stamp',1,'row',jsonb_build_object('id','probe-'||gen_random_uuid(),'name','probe',
+         'team',0,'scores','[0,0,0]'::jsonb,'version',0)),false);
+     if not (x ? 'saved') then raise exception 'write probe failed'; end if;
+     perform public.mission_rpc(jsonb_build_object('action','merge','events','[]'::jsonb,'sheetUrl',b.link));
+     raise exception using errcode='ZB001',message='rollback probe';
+   exception when sqlstate 'ZB001' then
+     return '{"ok":true,"writeChecked":true}'::jsonb;
+   end;
+ end if;
  if a='ping' then return '{"ok":true}'; end if;
  if a='receipt' then return coalesce((select receipts.result from receipts where op=(p->>'op')::uuid),'{"missing":true}'::jsonb); end if;
  if a='init' then
@@ -79,9 +97,9 @@ begin
      perform apply_event(x,true);
    end loop;
    if not exists(select from conflicts) and p->'prefs' is not null and p->'prefs'<>b.prefs then
-     update board set prefs=p->'prefs',rev=rev+1;
+     update board set prefs=p->'prefs',rev=rev+1 where singleton = true;
    end if;
-   update board set checked_at=date_trunc('minute',now());
+   update board set checked_at=date_trunc('minute',now()) where singleton = true;
  elsif a='resolve' then
    select event into x from conflicts where op=(p->>'op')::uuid;
    if not found then return '{"conflict":true}'; end if;
@@ -94,15 +112,15 @@ begin
    end if;
    delete from conflicts where op=(p->>'op')::uuid;
  elsif a='ack' then
-   update board set synced=(p->>'rev')::bigint,synced_at=now(),failed=false where synced<=(p->>'rev')::bigint;
+   update board set synced=(p->>'rev')::bigint,synced_at=now(),failed=false where synced<=(p->>'rev')::bigint and singleton = true;
    return '{"ok":true}';
  elsif a='failure' then
-   update board set failed=true;
+   update board set failed=true where singleton = true;
    return '{"ok":true}';
  elsif a='reset' then
    if b.round is distinct from (p->>'round')::bigint or b.synced<>b.rev or exists(select from conflicts)
    then return '{"conflict":true}'; end if;
-   update board set round=round+1,rev=rev+1;
+   update board set round=round+1,rev=rev+1 where singleton = true;
    result='{"archived":true}';
  end if;
  if changes then select * into b from board; end if;
@@ -128,4 +146,6 @@ begin
 end $$;
 revoke all on function public.mission_rpc(jsonb) from public,anon,authenticated;
 grant execute on function public.mission_rpc(jsonb) to service_role;
+-- Fail the migration rather than leaving a partially installed function.
+select public.mission_rpc('{"action":"probe"}'::jsonb) as write_test;
 commit;

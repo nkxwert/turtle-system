@@ -13,6 +13,10 @@ export class Problem extends Error {
 class ProviderError extends Error {}
 const stages = {
   status: "연결 확인",
+  probe: "쓰기 검사",
+  save: "점수 저장",
+  delete: "점수 삭제",
+  reset: "전체 초기화",
   init: "기존 기록 등록",
   merge: "기록 대조",
   ack: "동기화 완료 기록",
@@ -45,6 +49,7 @@ async function post(url, body, headers = {}, timeout = 12000) {
       .catch(() => null);
     const suggestion = body.p
       ? {
+          21000: "Supabase SQL Editor에서 최신 db/schema.sql을 실행하세요.",
           23505: "중복된 학번이 있는지 확인하세요.",
           42501: "Supabase 서버 키와 SQL 실행 권한을 확인하세요.",
           PGRST202: "db/schema.sql을 실행하고 다시 시도하세요.",
@@ -164,12 +169,14 @@ export async function sync({
   if (scheduled && (state.uninitialized || !state.due))
     return { skipped: true };
   try {
-    const delta = await gas("pull", { seed: !!state.uninitialized });
+    let delta = await gas("pull", { seed: !!state.uninitialized });
+    if (!delta.rev && !state.uninitialized)
+      delta = await gas("pull", { seed: true });
+    if (!delta.rev) validateImport(delta);
     if (state.uninitialized) {
       if (delta.rev)
         throw new Problem("다른 데이터베이스에 연결된 시트입니다.", 409);
       if (scheduled) return { skipped: true };
-      validateImport(delta);
       await sql({
         action: "init",
         missions: delta.missions,
@@ -182,16 +189,44 @@ export async function sync({
       scheduled &&
       !state.prefs.sync &&
       !delta.events.length &&
-      !state.failed
+      !state.syncFailed
     ) {
       await sql({ action: "checked" });
       return { skipped: true };
+    }
+    // A previous connection may have stopped after init, before the first sheet acknowledgement.
+    if (!delta.rev) {
+      const existing = await sql({
+        action: "merge",
+        snapshot: true,
+        events: [],
+        sheetUrl: delta.sheetUrl,
+      });
+      const byId = new Map(existing.rows.map((r) => [r.id, r]));
+      if (
+        existing.round !== delta.round ||
+        JSON.stringify(existing.missions) !== JSON.stringify(delta.missions) ||
+        delta.rows.some((r) => {
+          const saved = byId.get(r.id);
+          return (
+            !saved ||
+            saved.name !== r.name ||
+            saved.team !== r.team ||
+            saved.version !== r.version ||
+            JSON.stringify(saved.scores) !== JSON.stringify(r.scores)
+          );
+        })
+      )
+        throw new Problem(
+          "시트와 Supabase 기록이 달라 연결을 중단했습니다. 양쪽 기록을 확인하세요.",
+          409,
+        );
     }
     let snapshot = await sql({
       action: "merge",
       snapshot: !!(
         force ||
-        state.failed ||
+        state.syncFailed ||
         delta.events.length ||
         delta.rev !== state.rev
       ),
@@ -215,7 +250,7 @@ export async function sync({
       snapshot.dirty ||
       force ||
       delta.events.length ||
-      state.failed ||
+      state.syncFailed ||
       delta.rev !== snapshot.rev
     )
       await apply();
@@ -286,8 +321,12 @@ async function route(e) {
   if (action === "test") {
     const [supa, apps] = await Promise.all([
       test(dual, async () => {
-        await sql({ action: "status" });
-        return { ok: true };
+        const check = await sql({ action: "probe" });
+        if (!check.writeChecked)
+          throw new Problem(
+            "쓰기 검사 미지원 · 최신 db/schema.sql을 실행하세요.",
+          );
+        return check;
       }),
       test(SHEET_URL, async () => {
         if (!dual)
@@ -381,8 +420,14 @@ async function route(e) {
       );
     } catch {}
     if (!d || d.missing) {
-      const fallback = await gas(action, { emergency: true, event: e });
-      return { ...fallback, dual: true };
+      try {
+        const fallback = await gas(action, { emergency: true, event: e });
+        return { ...fallback, dual: true };
+      } catch (fallbackError) {
+        if (err instanceof ProviderError && err.message.includes("21000"))
+          throw err;
+        throw fallbackError;
+      }
     }
     if (!write) d = await sql(e);
   }
@@ -397,11 +442,21 @@ async function route(e) {
     return { ...(await legacy(e)), dual: true, needsInit: true };
   }
   if (action === "settings" && d.prefs?.mode === "apps") {
-    const replica = await gas("settings", { event: e });
+    const replica = await gas("settings", { event: e }).catch((err) => {
+      if (err.message === "먼저 Supabase 연결을 완료하세요.")
+        return { pending: 0 };
+      throw err;
+    });
     return { ...d, pending: replica.pending, dual: true };
   }
   if (d.routeApps) {
-    return { ...(await gas(action, { event: e })), dual: true };
+    try {
+      return { ...(await gas(action, { event: e })), dual: true };
+    } catch (err) {
+      if (err.message !== "먼저 Supabase 연결을 완료하세요.") throw err;
+      await sync({ force: true });
+      return { ...(await gas(action, { event: e })), dual: true };
+    }
   }
   return { ...d, dual: true };
 }
