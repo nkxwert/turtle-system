@@ -1,9 +1,6 @@
 import { createHmac, timingSafeEqual } from "node:crypto";
 
-const {
-  ADMIN_PASSWORD: password,
-  SHEET_SECRET: key,
-} = process.env;
+const { ADMIN_PASSWORD: password, SHEET_SECRET: key } = process.env;
 const sign = (t) =>
   createHmac("sha256", key + password)
     .update(t)

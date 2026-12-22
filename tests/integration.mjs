@@ -1,0 +1,141 @@
+import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
+import { rpc, db } from "./sql.mjs";
+import { book, gas } from "./fake.mjs";
+Object.assign(process.env, {
+  SUPABASE_SECRET_KEY: "test",
+  SUPABASE_URL: "https://local.invalid",
+  SHEET_URL: "sheet",
+  SHEET_SECRET: "test",
+});
+const { run, sync } = await import("../app/storage.js");
+let outage = false,
+  timeout = false,
+  tries = 0,
+  gasDown = false;
+global.fetch = async (url, init) => {
+  const body = JSON.parse(init.body);
+  if (url === "sheet") {
+    if (gasDown) throw Error("sheet unavailable");
+    return Response.json(gas(body));
+  }
+  if (outage) {
+    tries++;
+    throw Error("database unavailable");
+  }
+  const answer = await rpc(body.p).catch((err) => {
+    console.log(err.message);
+    throw err;
+  });
+  if (timeout && body.p.action === "save") throw Error("response lost");
+  return Response.json(answer);
+};
+const prefs = { mode: "supa", auto: true, sync: true, minutes: 5 };
+const read = () => run({ action: "read" });
+const list = () => run({ action: "list" });
+const row = {
+  id: "001",
+  name: "테스트",
+  team: 0,
+  version: 0,
+  scores: [10, 0, null],
+  missions: (await read()).missions,
+};
+const save = (r, round = 0) => ({
+  action: "save",
+  row: r,
+  op: randomUUID(),
+  round,
+});
+await run({ action: "configure", prefs });
+assert.equal((await read()).rows, undefined);
+let e = save(row);
+timeout = true;
+const { saved, emergency } = await run(e);
+assert(!emergency);
+timeout = false;
+assert.equal((await run(e)).saved.version, saved.version);
+assert.deepEqual((await list()).totals, [10, 0]);
+assert.equal(
+  (await run({ action: "lookup", id: "001" })).student.name,
+  row.name,
+);
+await assert.rejects(run(save(row)), { status: 409 });
+console.log("idempotency, receipt verification, lookup, totals passed");
+await sync();
+assert.equal(book.getSheetByName("점수").values[1][6], 10);
+outage = true;
+e = save({ ...row, ...saved, team: 1, scores: [10, 2, 3] });
+assert((await run(e)).emergency);
+assert.equal(tries, 4);
+await run(e);
+assert.equal(book.getSheetByName("비상 기록").values.length, 2);
+assert.deepEqual((await list()).totals, [0, 15]);
+outage = false;
+await sync();
+assert.deepEqual((await list()).totals, [0, 15]);
+console.log("failover and replay passed");
+const old = (await list()).rows[0];
+await run(save({ ...row, ...old, scores: [50, null, 0] }));
+outage = true;
+await run(save({ ...row, ...old, scores: [60, null, 0] }));
+outage = false;
+await assert.rejects(sync(), { status: 409 });
+const issues = (await run({ action: "settings" })).issues;
+assert.equal(issues.length, 1);
+await run({
+  action: "resolve",
+  op: issues[0].event.op,
+  choice: "pending",
+  version: issues[0].current.version,
+});
+assert.deepEqual((await list()).totals, [0, 60]);
+console.log("conflict resolution passed");
+await run({ action: "configure", prefs: { ...prefs, mode: "apps" } });
+await run({
+  action: "delete",
+  round: 0,
+  op: randomUUID(),
+  row: (await list()).rows[0],
+});
+await run({ action: "configure", prefs });
+assert.deepEqual((await list()).rows, []);
+gasDown = true;
+await run(save(row));
+await assert.rejects(sync());
+assert((await read()).syncFailed);
+gasDown = false;
+await run({ action: "reset", round: 0 });
+assert.equal(book.getSheetByName("점수 1").values[1][0], "001");
+assert.equal((await list()).rows.length, 0);
+await assert.rejects(run(save(row)), { status: 409 });
+console.log(
+  "manual switch, delete, sync failure, reset and stale client passed",
+);
+await run({ action: "configure", prefs: { ...prefs, auto: false } });
+outage = true;
+await assert.rejects(run({ action: "read" }), { status: 409 });
+outage = false;
+await run({ action: "configure", prefs });
+const fresh = (await read()).round;
+outage = true;
+await run(save(row, fresh));
+outage = false;
+assert.equal((await run({ action: "list", recover: true })).rows.length, 1);
+assert((await sync({ scheduled: true })).skipped);
+console.log("auto-off, recovery gate, cron interval passed");
+const due = () =>
+  db.exec("update mission.board set checked_at=now()-interval '6 minutes'");
+await run(save({ ...row, id: "002" }, fresh));
+await due();
+await sync({ scheduled: true });
+assert.equal(book.getSheetByName("점수").values[2][0], "002");
+await run({ action: "configure", prefs: { ...prefs, sync: false } });
+await run(save({ ...row, id: "003" }, fresh));
+await due();
+assert((await sync({ scheduled: true })).skipped);
+assert.equal(book.getSheetByName("점수").values.length, 3);
+await run({ action: "sync" });
+assert.equal(book.getSheetByName("점수").values[3][0], "003");
+console.log("scheduled sync, opt-out and manual refresh passed");
+await db.close();

@@ -6,7 +6,8 @@
   "scripts": {
     "build": "next build --webpack",
     "start": "next start",
-    "dev": "next dev --webpack"
+    "dev": "next dev --webpack",
+    "test": "node tests/integration.mjs"
   },
   "keywords": [],
   "author": "",
@@ -19,5 +20,8 @@
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
     "tailwindcss": "^4.3.5"
+  },
+  "devDependencies": {
+    "@electric-sql/pglite": "^0.6.4"
   }
 }

@@ -463,3 +463,116 @@ select.rabbit-label option:not(.rabbit-label) {
     padding: 8px;
   }
 }
+dialog {
+  margin: auto;
+  width: min(430px, 94vw);
+  max-height: 90dvh;
+  border: 0;
+  border-radius: 22px;
+  padding: 22px;
+  background: white;
+  color: #18253e;
+  box-shadow: 0 20px 60px #10234d24;
+  overscroll-behavior: contain;
+}
+dialog::backdrop {
+  background: #101b3666;
+  backdrop-filter: blur(3px);
+}
+body:has(dialog[open]) {
+  overflow: hidden;
+}
+dialog h2 {
+  font-size: 17px;
+  font-weight: 750;
+  margin: 20px 0 10px;
+}
+.prefline,
+.pair,
+.pending {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.prefline {
+  min-height: 40px;
+}
+.prefline span {
+  color: #586981;
+  font-size: 14px;
+}
+.prefline .good {
+  color: #10723a;
+}
+dialog input[type="checkbox"] {
+  appearance: none;
+  margin: 0;
+  width: 44px;
+  height: 26px;
+  background: #ccd5e1;
+  border-radius: 16px;
+  padding: 3px;
+  border: none;
+}
+dialog input[type="checkbox"]:before {
+  content: "";
+  display: block;
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+  background: white;
+  transition: transform 0.18s;
+}
+dialog input:checked {
+  background: #295bee;
+}
+dialog input:checked:before {
+  transform: translateX(18px);
+}
+dialog select {
+  padding: 7px 12px;
+}
+.pair button,
+.pair a,
+dialog .soft,
+dialog .primary,
+dialog .exit {
+  flex: 1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  width: 100%;
+  min-height: 44px;
+  margin: 8px 0;
+  border-radius: 12px;
+}
+.pair button,
+.pair a,
+dialog .soft {
+  color: #40516b;
+  background: #f3f6fb;
+  font-size: 14px;
+}
+.pair [aria-pressed="true"] {
+  color: #2152dd;
+  background: #edf3ff;
+  box-shadow: inset 0 0 0 1px #739eff;
+}
+dialog .exit,
+.warning {
+  color: #b32626;
+}
+.pending,
+.issue {
+  padding: 10px 14px;
+  border-radius: 14px;
+  background: #fff5dc;
+  color: #885516;
+  font-size: 14px;
+  margin-top: 12px;
+}
+.issue p {
+  overflow-wrap: anywhere;
+}

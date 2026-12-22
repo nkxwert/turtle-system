@@ -1,3 +1,5 @@
+import { run, Problem } from "../../storage";
+export const maxDuration = 60;
 import {
   equal,
   validSession,
@@ -22,7 +24,8 @@ export async function POST(req) {
   if (!password || !url || !key)
     return error(503, "관리자 및 시트 설정이 필요합니다.");
   try {
-    const { action, pin, row, round } = await req.json();
+    const { action, pin, row, round, id, op, prefs, version, choice } =
+      await req.json();
     if (action === "logout") {
       const r = NextResponse.json({});
       r.cookies.delete("admin");
@@ -51,6 +54,7 @@ export async function POST(req) {
       (!row ||
         !/^\d{1,12}$/.test(row.id) ||
         typeof row.id !== "string" ||
+        typeof row.name !== "string" ||
         !/^[\p{L}][\p{L} .'-]{0,39}$/u.test(row.name) ||
         ![0, 1].includes(row.team) ||
         !Array.isArray(row.scores) ||
@@ -61,39 +65,91 @@ export async function POST(req) {
         ))
     )
       return error(400, "입력값을 확인하세요.");
-    const res = await fetch(url, {
-      method: "POST",
-      body: JSON.stringify({
-        key,
-        compact: true,
-        reset,
-        round,
-        row: saving ? row : null,
-        remove: deleting ? { id: row.id, version: row.version } : null,
-      }),
-      cache: "no-store",
+    if (
+      ![
+        "login",
+        "read",
+        "list",
+        "lookup",
+        "totals",
+        "save",
+        "delete",
+        "reset",
+        "settings",
+        "test",
+        "sync",
+        "resolve",
+        "configure",
+      ].includes(action)
+    )
+      return error(400, "잘못된 요청");
+    if (action === "lookup" && !/^\d{1,12}$/.test(id))
+      return error(400, "학번을 확인하세요.");
+    if (
+      (saving || deleting || action === "resolve") &&
+      !/^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(op)
+    )
+      return error(400, "요청 ID를 확인하세요.");
+    if (
+      action === "resolve" &&
+      (!["pending", "current"].includes(choice) ||
+        !Number.isSafeInteger(version))
+    )
+      return error(400, "기록을 확인하세요.");
+    if (
+      action === "configure" &&
+      (!["apps", "supa"].includes(prefs?.mode) ||
+        ![1, 5, 10, 30, 60].includes(prefs.minutes) ||
+        typeof prefs.auto !== "boolean" ||
+        typeof prefs.sync !== "boolean")
+    )
+      return error(400, "설정을 확인하세요.");
+    const data = await run({
+      action: action === "login" ? "read" : action,
+      recover: req.cookies.get("recover")?.value === "1",
+      id,
+      round,
+      op,
+      version,
+      choice,
+      prefs:
+        action === "configure"
+          ? {
+              mode: prefs.mode,
+              auto: prefs.auto,
+              sync: prefs.sync,
+              minutes: prefs.minutes,
+            }
+          : undefined,
+      row: saving
+        ? {
+            id: row.id,
+            team: row.team,
+            name: row.name,
+            scores: row.scores,
+            version: row.version,
+            missions: row.missions,
+          }
+        : deleting
+          ? { id: row.id, version: row.version }
+          : undefined,
     });
-    const data = await res.json();
-    if (data.conflict)
-      return error(409, "시트가 변경됐습니다. 새로고침 후 다시 입력하세요.");
-    if (!res.ok) throw Error();
-    const headers = { "Cache-Control": "no-store" };
-    if (reset && (!data.archived || data.round === round))
-      return error(502, "Apps Script를 업데이트하세요.");
-    if (deleting) {
-      if (data.deleted !== row.id)
-        return error(502, "삭제하려면 Apps Script를 업데이트하세요.");
-      return NextResponse.json({ deleted: data.deleted }, { headers });
-    }
-    if (saving) {
-      const saved = data.saved ?? data.rows?.find((r) => r.id === row.id);
-      if (saved?.id !== row.id || !(saved.version > row.version)) throw Error();
-      return NextResponse.json({ saved }, { headers });
-    }
-    if (!data.missions?.length || !Array.isArray(data.rows)) throw Error();
     const r = NextResponse.json(data, {
       headers: { "Cache-Control": "no-store" },
     });
+    if (data.emergency || data.retryRecovery)
+      r.cookies.set("recover", "1", {
+        httpOnly: true,
+        sameSite: "strict",
+        secure: process.env.NODE_ENV === "production",
+        maxAge: sessionSeconds,
+        path: "/",
+      });
+    else if (
+      !["settings", "test"].includes(action) &&
+      req.cookies.has("recover")
+    )
+      r.cookies.delete("recover");
     if (action === "login") {
       r.cookies.set("admin", issueSession(), {
         httpOnly: true,
@@ -104,7 +160,8 @@ export async function POST(req) {
       });
     }
     return r;
-  } catch {
-    return error(502, "시트 연결을 확인하세요.");
+  } catch (e) {
+    if (e instanceof Problem) return error(e.status, e.message);
+    return error(503, "저장소 연결을 확인하세요.");
   }
 }

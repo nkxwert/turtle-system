@@ -37,7 +37,7 @@ function setup() {
 function startRound_(book, missions, rows) {
   const old = book.getSheetByName("점수"),
     totals = book.getSheetByName("팀 합계");
-  if (old && !totals) throw Error("팀 합계 탭을 확인하세요.");
+
   const next =
     1 +
     book.getSheets().reduce((max, s) => {
@@ -75,7 +75,7 @@ function startRound_(book, missions, rows) {
   try {
     if (old) {
       rename(old, "점수 " + next);
-      rename(totals, "팀 합계 " + next);
+      if (totals) rename(totals, "팀 합계 " + next);
     }
     rename(s, "점수");
     rename(t, "팀 합계");
@@ -115,6 +115,11 @@ function doPost(e) {
       missions.some((x) => !x)
     )
       return json({});
+    const req = JSON.parse(e.postData.contents);
+    if (req.bridge)
+      return json(bridge_(book, s, req, missions, values, sheetUrl, p));
+    if (p.getProperty("replica") && (row || remove || reset))
+      return json({ conflict: true });
     const current = s.getSheetId();
     if ((row || remove || reset) && round !== current)
       return json({ conflict: true });
@@ -183,4 +188,185 @@ function doPost(e) {
   } finally {
     lock.releaseLock();
   }
+}
+
+// All bridge calls run inside doPost's script lock. The journal is append-only.
+function bridge_(book, s, req, missions, values, sheetUrl, p) {
+  const action = req.bridge;
+  if (action === "ping") return { protocol: 2, ok: true };
+  if (missions.length !== 3)
+    return { error: "setup을 실행해 미션 3개로 전환하세요." };
+  const state = JSON.parse(p.getProperty("replica") || "null");
+  const current = state ? state.round : s.getSheetId();
+  const teams = ["토끼팀", "거북이팀"];
+  const rows = values
+    .filter((v) => v[0] !== "")
+    .map((v) => ({
+      id: String(v[0]),
+      name: v[1],
+      team: teams.indexOf(v[2]),
+      scores: v.slice(3, 6).map((x) => (x === "" ? null : x)),
+      version: Number(v[7]),
+    }));
+  let journal = book.getSheetByName("비상 기록");
+  const cursor = journal ? journal.getLastRow() : 0;
+  const common = {
+    protocol: 2,
+    sheetUrl,
+    missions,
+    round: current,
+    cursor,
+    rev: state ? state.rev : 0,
+  };
+  if (action === "pull") {
+    const ack = state ? state.cursor : 0;
+    if (ack > cursor) return { error: "비상 기록 탭을 복구하세요." };
+    const count = cursor - Math.max(1, ack);
+    const events =
+      count > 0
+        ? journal
+            .getRange(cursor - count + 1, 3, count, 1)
+            .getValues()
+            .map((v) => JSON.parse(v[0]))
+        : [];
+    return Object.assign(common, { events, rows: req.seed ? rows : undefined });
+  }
+  if (action === "apply") {
+    const d = req.snapshot;
+    if (cursor !== req.cursor || d.rev < common.rev || d.round < current)
+      return { conflict: true };
+    if (!state && req.seed && JSON.stringify(rows) !== JSON.stringify(req.seed))
+      return { conflict: true };
+    if (d.round !== current) s = startRoundSheet_(book, d.missions);
+    if (
+      !state ||
+      common.rev !== d.rev ||
+      state.cursor !== cursor ||
+      req.force
+    ) {
+      const grid = d.rows.map((r) => sheetRow_(r, teams));
+      s.getRange(1, 4, 1, 3).setValues([d.missions]);
+      const n = Math.max(grid.length, s.getLastRow() - 1);
+      while (grid.length < n) grid.push(["", "", "", "", "", "", "", ""]);
+      if (n + 1 > s.getMaxRows())
+        s.insertRowsAfter(s.getMaxRows(), n + 1 - s.getMaxRows());
+      if (n) s.getRange(2, 1, n, 8).setValues(grid);
+      s.getRange("A1:H1").setBackground("#2455dd").setFontColor("white");
+      s.hideColumns(8);
+      if (n) {
+        s.getRange(2, 3, n, 1).setFontColors(
+          grid.map((v) => [v[2] === teams[0] ? "#be2020" : "#147542"]),
+        );
+        s.getRange(2, 7, n, 1).setFontWeight("bold");
+      }
+      let summary =
+        book.getSheetByName("팀 합계") || book.insertSheet("팀 합계");
+      summary
+        .getRange(1, 1, 3, 4)
+        .setValues([
+          ["팀", "인원", "총점", "순위"],
+          ...teams.map((name, i) => [
+            name,
+            "=COUNTIF('점수'!C:C,A" + (i + 2) + ")",
+            "=SUMIF('점수'!C:C,A" + (i + 2) + ",'점수'!G:G)",
+            "=RANK(C" + (i + 2) + ",C2:C3,0)",
+          ]),
+        ]);
+      summary.setFrozenRows(1);
+      SpreadsheetApp.flush();
+    }
+    p.setProperty(
+      "replica",
+      JSON.stringify({
+        cursor,
+        round: d.round,
+        prefs: d.prefs,
+        rev: d.rev,
+        lastSync: Date.now(),
+      }),
+    );
+    return { protocol: 2, ok: true };
+  }
+  if (!state) return { error: "먼저 Supabase 연결을 완료하세요." };
+  if (state.cursor > cursor) return { error: "비상 기록 탭을 복구하세요." };
+  if (req.emergency && !state.prefs.auto && state.prefs.mode !== "apps")
+    return { error: "자동 전환이 꺼져 있습니다." };
+  if (!req.emergency && state.prefs.mode !== "apps") return { conflict: true };
+  const event = req.event;
+  const result = Object.assign(common, {
+    prefs: state.prefs,
+    lastSync: state.lastSync,
+    pending: Math.max(0, cursor - Math.max(1, state.cursor)),
+    emergency: state.prefs.mode !== "apps",
+  });
+  if (action === "save" || action === "delete") {
+    if (event.round !== current) return { conflict: true };
+    if (
+      action === "save" &&
+      (event.row.scores.length !== 3 ||
+        JSON.stringify(event.row.missions) !== JSON.stringify(missions))
+    )
+      return { conflict: true };
+    const r = event.row;
+    const saved = {
+      id: r.id,
+      name: r.name,
+      team: r.team,
+      scores: r.scores,
+      version: event.stamp,
+    };
+    const answer = action === "save" ? { saved } : { deleted: r.id };
+    if (
+      journal &&
+      journal
+        .getRange("A:A")
+        .createTextFinder(event.op)
+        .matchEntireCell(true)
+        .findNext()
+    )
+      return Object.assign(result, answer);
+    const i = values.findIndex((v) => String(v[0]) === r.id);
+    if (!result.emergency && (i < 0 ? 0 : Number(values[i][7])) !== r.version)
+      return { conflict: true };
+    if (!journal) {
+      journal = book.insertSheet("비상 기록");
+      journal.appendRow(["요청 ID", "기록 시각", "변경 내역"]);
+    }
+    journal.appendRow([event.op, new Date(), JSON.stringify(event)]);
+    SpreadsheetApp.flush();
+    if (action === "delete") {
+      if (i >= 0) s.deleteRow(i + 2);
+    } else {
+      s.getRange(i < 0 ? s.getLastRow() + 1 : i + 2, 1, 1, 8).setValues([
+        sheetRow_(saved, teams),
+      ]);
+    }
+    SpreadsheetApp.flush();
+    result.pending =
+      journal.getLastRow() - state.cursor - (state.cursor === 0 ? 1 : 0);
+    return Object.assign(result, answer);
+  }
+  result.totals = teams.map((_, i) =>
+    rows
+      .filter((r) => r.team === i)
+      .reduce((n, r) => n + r.scores.reduce((a, b) => a + Number(b), 0), 0),
+  );
+  if (action === "lookup")
+    result.student = rows.find((r) => r.id === event.id) || null;
+  if (action === "list") result.rows = rows;
+  return result;
+}
+function sheetRow_(r, teams) {
+  return [
+    r.id,
+    r.name,
+    teams[r.team],
+    ...r.scores.map((x) => (x === null ? "" : x)),
+    r.scores.reduce((a, b) => a + Number(b), 0),
+    r.version,
+  ];
+}
+function startRoundSheet_(book, missions) {
+  startRound_(book, missions, []);
+  return book.getSheetByName("점수");
 }

@@ -1,12 +1,12 @@
 "use client";
-import { useState, useEffect } from "react";
+import { useState, useEffect, useRef } from "react";
 import {
   Flag,
   ExternalLink,
   RotateCcw,
   Rabbit,
   Turtle,
-  LogOut,
+  Settings,
   ArrowRight,
   Check,
   Plus,
@@ -16,6 +16,7 @@ import {
   Trash2,
 } from "lucide-react";
 
+import Preferences from "./Preferences";
 const teams = ["토끼팀", "거북이팀"];
 const total = (row) => row.scores.reduce((a, b) => a + Number(b), 0);
 const blank = { id: "", name: "", team: null, scores: [], version: 0 };
@@ -46,93 +47,307 @@ export default function Board({ signedIn }) {
     [msg, say] = useState("");
   const [q, search] = useState(""),
     [filter, select] = useState("");
+  const [settings, panel] = useState(false),
+    [checks, report] = useState(null),
+    [offline, network] = useState(false);
+  const [pending, queue] = useState(null),
+    [last, savedAt] = useState(null);
+  const [lookup, find] = useState(false);
+  const active = useRef(false);
+  const sheetOnly = data?.legacy;
   const patch = (x) => {
     say("");
     edit({ ...row, ...x });
   };
   function open(x) {
     edit(x);
+    find(false);
     show(false);
     say("");
   }
-  async function request(action, pin, target) {
+  function clear() {
+    restore(false);
+    panel(false);
+    set(null);
+    open(blank);
+    search("");
+    select("");
+    report(null);
+    savedAt(null);
+  }
+  function storePending(body) {
+    queue(body);
+    try {
+      if (body) sessionStorage.setItem("missionPending", JSON.stringify(body));
+      else sessionStorage.removeItem("missionPending");
+    } catch {}
+  }
+  async function api(body) {
+    const res = await fetch("/api/score", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(58000),
+    });
+    const result = await res.json();
+    if (!res.ok)
+      throw Object.assign(new Error(result.message), { status: res.status });
+    return result;
+  }
+  async function request(action, arg, target) {
+    if (active.current) return;
+    if (
+      action === "logout" &&
+      pending &&
+      !confirm(
+        "이 탭에 저장 대기 중인 기록이 있습니다. 대기를 취소하고 로그아웃할까요?",
+      )
+    )
+      return;
+    active.current = true;
     wait(action);
     say("");
+    const writing = ["save", "delete"].includes(action);
+    const entry = {
+      ...row,
+      name: row.name.trim(),
+      missions: data?.missions,
+      scores: data?.missions.map((_, i) => row.scores[i] ?? null),
+    };
+    const body =
+      action === "retry"
+        ? pending
+        : {
+            action,
+            round: data?.round,
+            ...(action === "login" ? { pin: arg } : arg),
+            ...(writing
+              ? {
+                  op: crypto.randomUUID(),
+                  row: action === "save" ? entry : target,
+                }
+              : {}),
+          };
     try {
+      if (
+        writing &&
+        data.dual &&
+        !sheetOnly &&
+        typeof entry.name === "string" &&
+        (action === "delete" || entry.name.length > 0)
+      )
+        storePending(body);
+      const result = await api(body);
       if (action === "logout") {
-        restore(false);
-        set(null);
-        open(blank);
-        search("");
-        select("");
-      }
-      const entry = {
-        ...row,
-        name: row.name.trim(),
-        missions: data?.missions,
-        scores: data?.missions.map((_, i) => row.scores[i] ?? null),
-      };
-      const res = await fetch("/api/score", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          action,
-          round: data?.round,
-          pin,
-          row: action === "save" ? entry : target,
-        }),
-      });
-      const result = await res.json();
-      if (!res.ok) {
-        if (res.status === 401) {
-          restore(false);
-          set(null);
-          open(blank);
-          search("");
-          select("");
-        }
-        if (action !== "read" || res.status !== 401) say(result.message);
+        storePending(null);
+        clear();
         return;
       }
-      if (action === "read" && restoring) {
+      if (action === "test") {
+        report(result);
+        return;
+      }
+      if (["sync", "resolve", "configure", "settings"].includes(action)) {
+        set((prev) => ({
+          ...prev,
+          ...result,
+          needsInit: !!result.needsInit,
+          legacy: !!result.needsInit || !result.dual,
+          pending: result.pending ?? 0,
+          emergency: !!result.emergency,
+          rows: result.rows ?? prev.rows,
+        }));
+        if (data.round !== result.round) {
+          edit(blank);
+          find(false);
+        }
+        if (list && (action !== "settings" || data.round !== result.round)) {
+          const fresh = await api({ action: "list" });
+          set((prev) => ({ ...prev, ...fresh, rows: fresh.rows || [] }));
+        }
+        if (action !== "settings") {
+          say(
+            action === "configure"
+              ? "설정 저장 완료"
+              : action === "sync"
+                ? "동기화 완료"
+                : "처리 완료",
+          );
+        }
+        return;
+      }
+      if (writing || action === "retry") {
+        storePending(null);
+        savedAt(Date.now());
+        if (body.action === "save") {
+          open(blank);
+          say(result.emergency ? "비상 기록 저장 완료" : "저장 완료");
+        } else {
+          if (row.id === body.row.id) edit(blank);
+          say("삭제 완료");
+        }
+        set((prev) => {
+          const rows = prev.rows.filter((r) => r.id !== body.row.id);
+          if (result.saved) rows.push(result.saved);
+          return {
+            ...prev,
+            rows,
+            totals: null,
+            emergency: !!result.emergency,
+            pending: result.pending ?? prev.pending,
+          };
+        });
+        return;
+      }
+      if (restoring) {
         edit(
           (draft) =>
-            result.rows.find((student) => student.id === draft.id) ?? draft,
+            result.rows?.find((student) => student.id === draft.id) ?? draft,
         );
         restore(false);
+        if (!result.legacy && row.id) find(true);
       }
-      const roundChanged =
-        action === "read" && data && result.round !== data.round;
-      if (action === "reset" || roundChanged) {
-        set(result);
+      const changed = data && result.round !== data.round;
+      if (action === "reset" || changed) {
         edit(blank);
+        find(false);
         search("");
         select("");
-        say(roundChanged ? "새 회차로 전환 완료" : "전체 초기화 완료");
-      } else if (action === "delete") {
-        set({ ...data, rows: data.rows.filter((r) => r.id !== target.id) });
-        if (row.id === target.id) edit(blank);
-        say("삭제 완료");
-      } else if (action === "save") {
-        const updated = result.saved;
-        set({
-          ...data,
-          rows: row.version
-            ? data.rows.map((r) => (r.id === updated.id ? updated : r))
-            : [...data.rows, updated],
-        });
-        open(blank);
-        say("저장 완료");
-      } else if (action !== "logout") set(result);
-    } catch {
-      say("연결을 확인하세요.");
+        say(action === "reset" ? "전체 초기화 완료" : "새 회차로 전환 완료");
+      }
+      set({ ...result, rows: result.rows || [] });
+      if (action === "list") show(true);
+      if (action === "login" || restoring) {
+        try {
+          const draft = JSON.parse(sessionStorage.getItem("missionPending"));
+          if (draft && draft.round === result.round) queue(draft);
+          else if (draft) {
+            storePending(null);
+            say("이전 회차 대기 기록은 전송하지 않았습니다.");
+          }
+        } catch {}
+      }
+    } catch (err) {
+      if (err.status === 401) clear();
+      if (err.status === 409 || err.status === 400) {
+        if (writing || action === "retry") storePending(null);
+      }
+      if (action === "sync" || action === "configure" || action === "resolve") {
+        try {
+          const meta = await api({ action: "settings" });
+          set((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  issues: meta.issues,
+                  syncFailed: meta.syncFailed,
+                  conflictCount: meta.conflictCount,
+                }
+              : prev,
+          );
+        } catch {}
+      }
+      if (action !== "read" || err.status !== 401)
+        say(err.status ? err.message : "연결을 확인하세요.");
     } finally {
+      active.current = false;
       wait(false);
     }
   }
   useEffect(() => {
     if (signedIn) request("read");
+    const check = () => network(!navigator.onLine);
+    check();
+    window.addEventListener("online", check);
+    window.addEventListener("offline", check);
+    return () => {
+      window.removeEventListener("online", check);
+      window.removeEventListener("offline", check);
+    };
   }, []);
+  useEffect(() => {
+    if (
+      !pending ||
+      !data ||
+      offline ||
+      busy ||
+      settings ||
+      pending.round !== data.round
+    )
+      return;
+    const timer = setTimeout(() => request("retry"), 12000);
+    return () => clearTimeout(timer);
+  }, [pending, offline, busy, settings, data?.round]);
+  useEffect(() => {
+    if (
+      !data ||
+      sheetOnly ||
+      list ||
+      row.version ||
+      !row.id ||
+      restoring ||
+      busy ||
+      !lookup
+    )
+      return;
+    let cancelled = false;
+    const timer = setTimeout(async () => {
+      try {
+        const result = await api({ action: "lookup", id: row.id });
+        if (cancelled) return;
+        if (result.round !== data.round) {
+          request("read");
+          return;
+        }
+        if (result.student) edit(result.student);
+        set((prev) => ({ ...prev, emergency: !!result.emergency }));
+        find(false);
+      } catch (err) {
+        if (!cancelled) {
+          if (err.status === 401) clear();
+          say("조회 실패 · 학번을 다시 입력하세요.");
+        }
+      }
+    }, 300);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [row.id, lookup, busy, list, restoring, data?.round, sheetOnly]);
+  useEffect(() => {
+    if (!list || !data || sheetOnly || settings || busy || offline) return;
+    let stop = false,
+      timer;
+    async function refresh() {
+      if (stop) return;
+      try {
+        if (!document.hidden) {
+          const result = await api({ action: "totals" });
+          if (stop) return;
+          if (result.round !== data.round) {
+            request("list");
+            return;
+          }
+          set((prev) => ({
+            ...prev,
+            ...result,
+            emergency: !!result.emergency,
+          }));
+        }
+      } catch (e) {
+        if (!stop) {
+          if (e.status === 401) clear();
+          else say("팀 점수 갱신 실패");
+        }
+      }
+      if (!stop) timer = setTimeout(refresh, 5000);
+    }
+    timer = setTimeout(refresh, 5000);
+    return () => {
+      stop = true;
+      clearTimeout(timer);
+    };
+  }, [list, busy, settings, offline, sheetOnly, data?.round]);
   useEffect(() => {
     if (!msg.endsWith("완료")) return;
     const id = setTimeout(() => say(""), 1800);
@@ -212,7 +427,7 @@ export default function Board({ signedIn }) {
       type="button"
       className="trash"
       aria-label={r.name + " 삭제"}
-      disabled={!!busy}
+      disabled={!!busy || !!pending}
       onClick={(e) => {
         e.stopPropagation();
         remove(r);
@@ -233,7 +448,8 @@ export default function Board({ signedIn }) {
                 disabled={!!busy || restoring}
                 className={list === !!i ? "active" : ""}
                 onClick={() => {
-                  show(!!i);
+                  if (i) request("list");
+                  else show(false);
                   say("");
                 }}
               >
@@ -242,15 +458,58 @@ export default function Board({ signedIn }) {
             ))}
           </nav>
           <button
-            aria-label="로그아웃"
-            disabled={!!busy}
-            onClick={() => request("logout")}
+            aria-label="설정"
+            disabled={!!busy || !data}
+            onClick={() => {
+              panel(true);
+              request("settings");
+            }}
           >
-            <LogOut />
+            <Settings />{" "}
           </button>
         </div>
       </header>
       <main>
+        {settings && data && (
+          <Preferences
+            {...{ data, request, busy, msg, checks, last, pending }}
+            close={() => {
+              if (!busy) {
+                panel(false);
+                say("");
+              }
+            }}
+          />
+        )}
+        {offline && <small>오프라인 · 연결을 기다리는 중</small>}
+        {data?.emergency && (
+          <small className="warning">
+            비상 모드 · Apps Script · 마지막 동기화 기준
+          </small>
+        )}
+        {(data?.syncFailed || data?.conflictCount > 0) && (
+          <small className="warning">
+            동기화 확인 필요 · 설정을 열어주세요
+          </small>
+        )}
+        {pending && !busy && (
+          <div className="pending">
+            저장 대기 1건
+            <button
+              disabled={pending.round !== data?.round}
+              onClick={() => request("retry")}
+            >
+              재시도
+            </button>
+            <button
+              onClick={() => {
+                if (confirm("저장 대기를 취소할까요?")) storePending(null);
+              }}
+            >
+              대기 취소
+            </button>
+          </div>
+        )}
         <div className="flex items-center justify-between my-3 md:my-6">
           <h1>
             {list ? "점수 관리" : row.version ? "점수 수정" : "점수 입력"}
@@ -270,9 +529,9 @@ export default function Board({ signedIn }) {
               <button
                 aria-label="새로고침"
                 disabled={!!busy}
-                onClick={() => request("read")}
+                onClick={() => request("list")}
               >
-                <RefreshCw className={busy === "read" ? "spin" : ""} />
+                <RefreshCw className={busy === "list" ? "spin" : ""} />
               </button>
               <button
                 className="primary"
@@ -302,10 +561,12 @@ export default function Board({ signedIn }) {
                 <article key={t} className={"team" + i}>
                   <Team i={i} />
                   <b>
-                    {rows
-                      .filter((r) => r.team === i)
-                      .reduce((a, r) => a + total(r), 0)
-                      .toLocaleString()}
+                    {(
+                      data.totals?.[i] ??
+                      rows
+                        .filter((r) => r.team === i)
+                        .reduce((a, r) => a + total(r), 0)
+                    ).toLocaleString()}
                     점
                   </b>
                 </article>
@@ -400,7 +661,9 @@ export default function Board({ signedIn }) {
             </section>
             <button
               className="reset-all"
-              disabled={!!busy}
+              disabled={
+                !!busy || !!pending || data.emergency || data.conflictCount > 0
+              }
               onClick={() => {
                 if (
                   confirm(
@@ -423,13 +686,13 @@ export default function Board({ signedIn }) {
             <form
               onSubmit={(e) => {
                 e.preventDefault();
-                if (restoring || busy) return;
+                if (restoring || busy || lookup || pending) return;
                 if (row.team === null) return say("팀을 선택하세요.");
                 request("save");
               }}
             >
               <fieldset
-                disabled={!!busy && !restoring}
+                disabled={(!!busy && !restoring) || !!pending}
                 className="grid md:grid-cols-2 gap-8"
               >
                 <div className="identity flex flex-col gap-5">
@@ -444,8 +707,9 @@ export default function Board({ signedIn }) {
                       onChange={(e) => {
                         const id = e.target.value.replace(/\D/g, "");
                         say("");
+                        find(!!id && !sheetOnly);
                         edit(
-                          rows.find((r) => r.id === id) || {
+                          (sheetOnly && rows.find((r) => r.id === id)) || {
                             ...(row.version ? blank : row),
                             id,
                           },
@@ -458,7 +722,7 @@ export default function Board({ signedIn }) {
                     <input
                       required
                       maxLength={40}
-                      disabled={restoring}
+                      disabled={restoring || lookup}
                       placeholder="이름 입력"
                       value={row.name}
                       onChange={(e) => patch({ name: e.target.value })}
@@ -471,7 +735,7 @@ export default function Board({ signedIn }) {
                         <button
                           key={t}
                           type="button"
-                          disabled={restoring}
+                          disabled={restoring || lookup}
                           aria-pressed={row.team === i}
                           className={"choice team" + i}
                           onClick={() => patch({ team: i })}
@@ -487,6 +751,7 @@ export default function Board({ signedIn }) {
                     <label key={i}>
                       {m}
                       <input
+                        disabled={lookup}
                         type="number"
                         min="0"
                         max="999999"
@@ -525,13 +790,22 @@ export default function Board({ signedIn }) {
                 ) : (
                   <>
                     개인 합계<b>{total(row).toLocaleString()}점</b>
-                    <button className="primary" disabled={!!busy}>
-                      {busy ? (
+                    <button
+                      className="primary"
+                      disabled={!!busy || lookup || !!pending}
+                    >
+                      {busy || lookup ? (
                         <LoaderCircle className="spin" />
                       ) : msg === "저장 완료" ? (
                         <Check />
                       ) : null}
-                      {busy ? "저장 중" : msg === "저장 완료" ? "완료" : "저장"}
+                      {lookup
+                        ? "조회 중"
+                        : busy
+                          ? "저장 중"
+                          : msg === "저장 완료"
+                            ? "완료"
+                            : "저장"}
                     </button>
                   </>
                 )}{" "}
