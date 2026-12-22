@@ -82,16 +82,23 @@ export default function Page() {
       });
       const result = await res.json();
       if (!res.ok) {
-        if (res.status === 401) set(null);
+        if (res.status === 401) {
+          set(null);
+          open(blank);
+          search("");
+          select("");
+        }
         if (action !== "read" || res.status !== 401) say(result.message);
         return;
       }
-      if (action === "reset") {
+      const roundChanged =
+        action === "read" && data && result.round !== data.round;
+      if (action === "reset" || roundChanged) {
         set(result);
         edit(blank);
         search("");
         select("");
-        say("전체 초기화 완료");
+        say(roundChanged ? "새 회차로 전환 완료" : "전체 초기화 완료");
       } else if (action === "delete") {
         set({ ...data, rows: data.rows.filter((r) => r.id !== target.id) });
         if (row.id === target.id) edit(blank);
