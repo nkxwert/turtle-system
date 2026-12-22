@@ -1,4 +1,9 @@
-import { createHmac, timingSafeEqual } from "node:crypto";
+import {
+  equal,
+  validSession,
+  issueSession,
+  sessionSeconds,
+} from "../../session";
 import { NextResponse } from "next/server";
 
 const {
@@ -6,14 +11,6 @@ const {
   SHEET_URL: url,
   SHEET_SECRET: key,
 } = process.env;
-const sign = (t) =>
-  createHmac("sha256", key + password)
-    .update(t)
-    .digest("hex");
-const equal = (a, b) =>
-  typeof a === "string" &&
-  Buffer.byteLength(a) === Buffer.byteLength(b) &&
-  timingSafeEqual(Buffer.from(a), Buffer.from(b));
 const error = (status, message) => NextResponse.json({ message }, { status });
 
 export async function POST(req) {
@@ -31,10 +28,9 @@ export async function POST(req) {
       r.cookies.delete("admin");
       return r;
     }
-    const [exp = "", sig] = (req.cookies.get("admin")?.value || "").split(".");
     if (action === "login") {
       if (!equal(pin, password)) return error(401, "비밀번호를 확인하세요.");
-    } else if (!(Number(exp) > Date.now() && equal(sig, sign(exp))))
+    } else if (!validSession(req.cookies.get("admin")?.value))
       return error(401, "다시 로그인하세요.");
     const reset = action === "reset";
     if (reset && !Number.isSafeInteger(round))
@@ -99,12 +95,11 @@ export async function POST(req) {
       headers: { "Cache-Control": "no-store" },
     });
     if (action === "login") {
-      const t = String(Date.now() + 28800000);
-      r.cookies.set("admin", t + "." + sign(t), {
+      r.cookies.set("admin", issueSession(), {
         httpOnly: true,
         sameSite: "strict",
         secure: process.env.NODE_ENV === "production",
-        maxAge: 28800,
+        maxAge: sessionSeconds,
         path: "/",
       });
     }

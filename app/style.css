@@ -59,7 +59,7 @@ button {
   border-radius: 10px;
   white-space: nowrap;
 }
-button:hover,
+button:where(:not(.choice, .primary)):hover,
 .active {
   color: #2354df;
   background: #eef3ff;
@@ -111,7 +111,6 @@ input:focus {
   background: #fef2f2;
 }
 .team0,
-.choice.team0[aria-pressed],
 .rabbit-label {
   color: #c81e1e;
 }
