@@ -12,6 +12,7 @@ export class Problem extends Error {
 // Preserve transient-error retries without exposing provider bodies or credentials.
 class ProviderError extends Error {}
 class StalePreferences extends Problem {}
+class VersionConflict extends Problem {}
 const stages = {
   status: "연결 확인",
   probe: "쓰기 검사",
@@ -83,16 +84,31 @@ async function post(url, body, headers = {}, timeout = 12000) {
   }
 }
 function checked(result) {
+  if (!result || typeof result !== "object" || Array.isArray(result))
+    throw new ProviderError("저장소 응답을 확인할 수 없습니다.");
   if (result.stalePrefs)
     throw new StalePreferences(
       "다른 담당자가 설정을 바꿨습니다. 설정을 다시 열어주세요.",
       409,
     );
   if (result.conflict)
-    throw new Problem("기록이 변경됐습니다. 새로고침하세요.", 409);
+    throw new VersionConflict("기록이 변경됐습니다. 새로고침하세요.", 409);
   if (result.wrongSheet) throw new Problem("연결된 시트가 다릅니다.", 409);
   if (result.error) throw new Problem(result.error, 409);
   return result;
+}
+function confirmed(e, result) {
+  if (e.action === "delete") return result.deleted === e.row.id;
+  if (e.action !== "save") return true;
+  const r = result.saved;
+  return (
+    r?.id === e.row.id &&
+    r.name === e.row.name &&
+    r.team === e.row.team &&
+    Number.isSafeInteger(r.version) &&
+    r.version > 0 &&
+    JSON.stringify(r.scores) === JSON.stringify(e.row.scores)
+  );
 }
 async function sql(p) {
   const headers = {
@@ -107,7 +123,10 @@ async function sql(p) {
     headers,
     ["merge", "init", "align"].includes(p.action) ? 15000 : 3500,
   );
-  return checked(answer);
+  const result = checked(answer);
+  if (!result.routeApps && !result.uninitialized && !confirmed(p, result))
+    throw new ProviderError("Supabase 저장 결과를 확인할 수 없습니다.");
+  return result;
 }
 async function gas(bridge, params = {}) {
   const result = checked(
@@ -317,6 +336,8 @@ export async function sync({
   scheduled = false,
 } = {}) {
   const state = await sql({ action: "status" });
+  if (reset && state.round !== round)
+    throw new VersionConflict("이미 다른 회차로 바뀌었습니다.", 409);
   if (scheduled && (state.uninitialized || !state.due))
     return { skipped: true };
   try {
@@ -419,6 +440,12 @@ export async function sync({
     }
     return snapshot;
   } catch (e) {
+    // Another server may already have completed this reset. Do not
+    // flag its new round as failed when our stale request loses the race.
+    if (reset && e instanceof VersionConflict) {
+      const latest = await sql({ action: "status" }).catch(() => null);
+      if (latest && latest.round !== round && !latest.dirty) throw e;
+    }
     // A rejected settings edit did not alter either store.
     if (!(e instanceof StalePreferences))
       await sql({ action: "failure" }).catch(() => {});
@@ -469,12 +496,24 @@ async function legacy(e) {
     throw new Problem("시트 설정을 확인하세요.");
   return { ...d, legacy: true, prefs: defaults, dual: false };
 }
+// Suppress competing sheet exports in one worker. The database still
+// enforces the round and revision across independent workers.
+const resetting = new Set();
 export async function run(e) {
+  const reset = e.action === "reset";
+  if (reset && resetting.has(e.round))
+    throw new VersionConflict("이미 초기화 중입니다.", 409);
+  if (reset) resetting.add(e.round);
   try {
-    return await route(e);
+    const result = await route(e);
+    if (!confirmed(e, result))
+      throw new Problem("저장 결과를 확인할 수 없습니다. 다시 시도하세요.");
+    return result;
   } catch (err) {
     if (err instanceof ProviderError) throw new Problem(err.message);
     throw err;
+  } finally {
+    if (reset) resetting.delete(e.round);
   }
 }
 async function route(e) {
@@ -565,7 +604,9 @@ async function route(e) {
           retryRecovery: true,
         };
       }
-    } else if (!write) {
+    } else {
+      // Already in emergency mode and the primary is still unreachable.
+      // The journal deduplicates the original op if a reply was lost.
       return {
         ...(await gas(action, { emergency: true, event: e })),
         dual: true,
@@ -582,7 +623,7 @@ async function route(e) {
         write ? { action: "receipt", op: e.op } : { action: "status" },
       );
     } catch {}
-    if (!d || d.missing) {
+    if (!d || d.missing || (write && !confirmed(e, d) && !d.uninitialized)) {
       try {
         const fallback = await gas(action, { emergency: true, event: e });
         return { ...fallback, dual: true };

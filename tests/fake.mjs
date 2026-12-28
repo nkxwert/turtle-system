@@ -44,7 +44,14 @@ export const book = {
       getDataRange() {
         return { getValues: () => structuredClone(this.values) };
       },
-      getMaxRows: () => 1000,
+      capacity: 1000,
+      getMaxRows() {
+        return Math.max(this.capacity, this.values.length);
+      },
+      insertRowsAfter(n, count) {
+        if (n !== this.getMaxRows()) throw Error("expect append to grid");
+        this.capacity = n + count;
+      },
       setFrozenRows() {},
       getRange(n, col, count, width) {
         return {

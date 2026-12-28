@@ -17,6 +17,7 @@ import {
 } from "lucide-react";
 
 import Preferences from "./Preferences";
+import { createOutbox } from "./outbox";
 const teams = ["토끼팀", "거북이팀"];
 const total = (row) => row.scores.reduce((a, b) => a + Number(b), 0);
 const blank = { id: "", name: "", team: null, scores: [], version: 0 };
@@ -92,11 +93,16 @@ export default function Board({ signedIn }) {
     [last, savedAt] = useState(null);
   const [lookup, find] = useState(false);
   const active = useRef(false);
+  const outbox = useRef(null);
+  const retrySoon = useRef(false);
+  const [tabOnly, limitToTab] = useState(false);
   const listRequest = useRef(null);
+  const nextAutoList = useRef(0);
   const [listState, markList] = useState("idle");
   const loadingList = listState === "loading";
   const staleList =
     listState === "failed" || listState === "stale" || loadingList;
+  const staleRows = staleList || !!data?.rowsBehind;
   const [resetEntry, confirmEntry] = useState(false);
   const [resetRound, confirmRound] = useState(null);
   const sheetOnly = data?.legacy;
@@ -122,17 +128,28 @@ export default function Board({ signedIn }) {
     report(null);
     savedAt(null);
   }
-  function storePending(body) {
-    queue(body);
-    try {
-      if (body) sessionStorage.setItem("missionPending", JSON.stringify(body));
-      else sessionStorage.removeItem("missionPending");
-    } catch {}
+  function finishPending() {
+    retrySoon.current = false;
+    outbox.current?.finish();
+    queue(null);
+    limitToTab(false);
+  }
+  async function restorePending(round) {
+    const { draft, skipped } = await outbox.current.restore(round);
+    if (draft) {
+      retrySoon.current = true;
+      queue(draft);
+      if (draft.action === "save") {
+        edit(draft.row);
+        find(false);
+      }
+    } else if (skipped) say("이전 회차 대기 기록은 전송하지 않았습니다.");
   }
   async function api(body, signal) {
     const timeout = AbortSignal.timeout(58000);
     const res = await fetch("/api/score", {
       method: "POST",
+      keepalive: body.action === "save" || body.action === "delete",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(body),
       signal:
@@ -156,6 +173,7 @@ export default function Board({ signedIn }) {
   }
   function leaveList() {
     stopList();
+    nextAutoList.current = 0;
     show(false);
     markList("idle");
   }
@@ -234,11 +252,14 @@ export default function Board({ signedIn }) {
         !sheetOnly &&
         typeof entry.name === "string" &&
         (action === "delete" || entry.name.length > 0)
-      )
-        storePending(body);
+      ) {
+        queue(body);
+        limitToTab(!(await outbox.current.keep(body)));
+      }
       const result = await api(body);
       if (action === "logout") {
-        storePending(null);
+        finishPending();
+        outbox.current = null;
         clear();
         return;
       }
@@ -285,7 +306,13 @@ export default function Board({ signedIn }) {
         return;
       }
       if (writing || action === "retry") {
-        storePending(null);
+        if (
+          body.action === "save"
+            ? result.saved?.id !== body.row.id
+            : result.deleted !== body.row.id
+        )
+          throw new Error("unconfirmed");
+        finishPending();
         savedAt(Date.now());
         if (body.action === "save") {
           open(blank);
@@ -306,7 +333,12 @@ export default function Board({ signedIn }) {
             pending: result.pending ?? prev.pending,
           };
         });
+        if (action === "retry") await restorePending(data.round);
         return;
+      }
+      const { recoverySession, ...snapshot } = result;
+      if (action === "login" || restoring) {
+        outbox.current = await createOutbox(recoverySession);
       }
       if (restoring) {
         edit(
@@ -327,25 +359,16 @@ export default function Board({ signedIn }) {
         say(action === "reset" ? "전체 초기화 완료" : "새 회차로 전환 완료");
       }
       set({
-        ...result,
+        ...snapshot,
         rows: result.rows || [],
         complete: Array.isArray(result.rows),
       });
-      if (action === "login" || restoring) {
-        try {
-          const draft = JSON.parse(sessionStorage.getItem("missionPending"));
-          if (draft && draft.round === result.round) queue(draft);
-          else if (draft) {
-            storePending(null);
-            say("이전 회차 대기 기록은 전송하지 않았습니다.");
-          }
-        } catch {}
-      }
+      if (action === "login" || restoring) await restorePending(result.round);
     } catch (err) {
       if (err.status === 401) clear();
       if (action === "reset" && list && err.status !== 401) refreshList();
       if (err.status === 409 || err.status === 400) {
-        if (writing || action === "retry") storePending(null);
+        if (writing || action === "retry") finishPending();
       }
       if (action === "sync" || action === "configure" || action === "resolve") {
         setReview(err.review ?? null);
@@ -385,7 +408,10 @@ export default function Board({ signedIn }) {
   }
   useEffect(() => {
     if (signedIn) request("read");
-    const check = () => network(!navigator.onLine);
+    const check = () => {
+      if (!navigator.onLine) retrySoon.current = true;
+      network(!navigator.onLine);
+    };
     check();
     window.addEventListener("online", check);
     window.addEventListener("offline", check);
@@ -405,7 +431,13 @@ export default function Board({ signedIn }) {
       pending.round !== data.round
     )
       return;
-    const timer = setTimeout(() => request("retry"), 12000);
+    const timer = setTimeout(
+      () => {
+        retrySoon.current = false;
+        request("retry");
+      },
+      retrySoon.current ? 1500 : 12000,
+    );
     return () => clearTimeout(timer);
   }, [pending, offline, busy, settings, data?.round]);
   useEffect(() => {
@@ -442,7 +474,7 @@ export default function Board({ signedIn }) {
           say("조회 실패 · 학번을 다시 입력하세요.");
         }
       }
-    }, 300);
+    }, 180);
     return () => {
       controller.abort();
       clearTimeout(timer);
@@ -457,6 +489,13 @@ export default function Board({ signedIn }) {
     sheetOnly,
     resetEntry,
   ]);
+  useEffect(() => {
+    if (listState !== "failed" || !list || offline || busy || settings) return;
+    const timer = setTimeout(() => {
+      if (!document.hidden) refreshList();
+    }, 12000);
+    return () => clearTimeout(timer);
+  }, [listState, list, offline, busy, settings]);
   useEffect(() => {
     if (
       staleList ||
@@ -488,19 +527,43 @@ export default function Board({ signedIn }) {
             refreshList();
             return;
           }
-          if (
+          const changed =
             (result.rev != null && result.rev !== data.rev) ||
-            (result.pending ?? 0) !== (data.pending ?? 0) ||
-            !!result.emergency !== !!data.emergency
-          ) {
+            (result.pending ?? 0) !== (data.pending ?? 0);
+          if (!!result.emergency !== !!data.emergency) {
             refreshList();
             return;
           }
-          set((prev) => ({
-            ...prev,
-            ...result,
-            emergency: !!result.emergency,
-          }));
+          // Keep polling the small totals response every five seconds. A
+          // continuously changing large roster need not be exported each time.
+          if (changed || data.rowsBehind) {
+            if (Date.now() >= nextAutoList.current) {
+              nextAutoList.current =
+                Date.now() + Math.min(120000, data.rows.length * 100);
+              refreshList();
+              return;
+            }
+            set((prev) =>
+              prev ? { ...prev, ...result, rowsBehind: true } : prev,
+            );
+          } else {
+            // A quiet poll should not rerender every table row and mobile card.
+            set((prev) => {
+              if (!prev) return prev;
+              if (
+                prev.totals &&
+                result.totals &&
+                prev.totals[0] === result.totals[0] &&
+                prev.totals[1] === result.totals[1] &&
+                prev.conflictCount === result.conflictCount &&
+                prev.syncFailed === result.syncFailed &&
+                prev.lastSync === result.lastSync
+              )
+                return prev;
+              return { ...prev, ...result, emergency: !!result.emergency };
+            });
+          }
+          say((prev) => (prev === "팀 점수 갱신 실패" ? "" : prev));
         }
       } catch (e) {
         if (!stop) {
@@ -523,6 +586,8 @@ export default function Board({ signedIn }) {
     sheetOnly,
     data?.round,
     data?.rev,
+    data?.rowsBehind,
+    data?.rows?.length,
     data?.pending,
     data?.emergency,
     resetRound,
@@ -611,7 +676,7 @@ export default function Board({ signedIn }) {
       type="button"
       className="trash"
       aria-label={r.name + " 삭제"}
-      disabled={!!busy || !!pending || staleList}
+      disabled={!!busy || !!pending || staleRows}
       onClick={(e) => {
         e.stopPropagation();
         remove(r);
@@ -678,6 +743,9 @@ export default function Board({ signedIn }) {
             동기화 확인 필요 · 설정을 열어주세요
           </small>
         )}
+        {pending && tabOnly && !busy && (
+          <small className="warning">대기 중에는 이 탭을 닫지 마세요.</small>
+        )}
         {pending && !busy && (
           <div className="pending">
             저장 대기 1건
@@ -689,7 +757,7 @@ export default function Board({ signedIn }) {
             </button>
             <button
               onClick={() => {
-                if (confirm("저장 대기를 취소할까요?")) storePending(null);
+                if (confirm("저장 대기를 취소할까요?")) finishPending();
               }}
             >
               대기 취소
@@ -759,6 +827,9 @@ export default function Board({ signedIn }) {
         {list ? (
           <>
             {loadingList && <small role="status">목록 갱신 중</small>}
+            {!staleList && data.rowsBehind && (
+              <small role="status">목록 변경됨 · 새로고침</small>
+            )}
             {listState === "failed" && (
               <small className="warning" role="status">
                 목록 갱신 실패 · 새로고침하세요.
@@ -807,7 +878,7 @@ export default function Board({ signedIn }) {
                   ))}
                 </select>
               </div>
-              <div className="cards md:hidden" data-stale={staleList}>
+              <div className="cards md:hidden" data-stale={staleRows}>
                 {visible.map((r) => (
                   <div key={r.id}>
                     <button
@@ -834,7 +905,7 @@ export default function Board({ signedIn }) {
               </div>
               <div
                 className="overflow-auto hidden md:block"
-                data-stale={staleList}
+                data-stale={staleRows}
               >
                 <table>
                   <thead>
@@ -879,7 +950,7 @@ export default function Board({ signedIn }) {
                   </tbody>
                 </table>
               </div>
-              {!staleList && !visible.length && (
+              {!staleRows && !visible.length && (
                 <small>표시할 기록이 없습니다</small>
               )}
             </section>
@@ -887,7 +958,7 @@ export default function Board({ signedIn }) {
               className="reset-all"
               disabled={
                 !!busy ||
-                staleList ||
+                staleRows ||
                 !!pending ||
                 data.emergency ||
                 data.conflictCount > 0

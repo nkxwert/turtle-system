@@ -21,3 +21,18 @@ export function validSession(token) {
   const [exp, sig] = token.split(".");
   return Number(exp) > Date.now() && equal(sig, sign(exp));
 }
+
+// Domain-separated from the signed cookie. Never return the cookie itself.
+export function recoverySession(token) {
+  const id =
+    token +
+    "|" +
+    process.env.SHEET_URL +
+    "|" +
+    (process.env.SUPABASE_URL || "");
+  return {
+    key: Buffer.from(sign("outbox-key:" + id), "hex").toString("base64"),
+    scope: sign("outbox-id:" + id).slice(0, 24),
+    expires: Number(token.split(".")[0]),
+  };
+}

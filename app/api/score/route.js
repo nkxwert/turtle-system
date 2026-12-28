@@ -4,6 +4,7 @@ import {
   equal,
   validSession,
   issueSession,
+  recoverySession,
   sessionSeconds,
 } from "../../session";
 import { NextResponse } from "next/server";
@@ -151,6 +152,10 @@ export async function POST(req) {
           ? { id: row.id, version: row.version }
           : undefined,
     });
+    const token =
+      action === "login" ? issueSession() : req.cookies.get("admin")?.value;
+    if (action === "login" || action === "read")
+      data.recoverySession = recoverySession(token);
     const r = NextResponse.json(data, {
       headers: { "Cache-Control": "no-store" },
     });
@@ -168,7 +173,7 @@ export async function POST(req) {
     )
       r.cookies.delete("recover");
     if (action === "login") {
-      r.cookies.set("admin", issueSession(), {
+      r.cookies.set("admin", token, {
         httpOnly: true,
         sameSite: "strict",
         secure: process.env.NODE_ENV === "production",

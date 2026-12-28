@@ -181,4 +181,53 @@ const latest = await read();
 assert.equal(latest.prefs.minutes, 10);
 assert.equal(latest.syncFailed, false);
 console.log("stale settings rejected without scheduling a spurious sync");
+const currentRound = (await read()).round;
+const goodFetch = global.fetch;
+let degraded = false;
+
+global.fetch = async (url, init) => {
+  const req = JSON.parse(init.body);
+  if (url === "sheet") {
+    if (degraded && req.bridge === "save")
+      return Response.json({ protocol: 2 });
+  } else if (degraded) {
+    return Response.json({});
+  }
+  return goodFetch(url, init);
+};
+degraded = true;
+await assert.rejects(run(save({ ...row, id: "911" }, currentRound)), {
+  status: 503,
+});
+degraded = false;
+assert(!(await list()).rows.some((r) => r.id === "911"));
+console.log("missing write acknowledgement cannot be reported as saved");
+const ops = Array.from({ length: 30 }, () =>
+  run({ action: "reset", round: currentRound }),
+);
+const concurrent = await Promise.allSettled(ops);
+assert.equal(concurrent.filter((x) => x.status === "fulfilled").length, 1);
+assert.equal(concurrent.filter((x) => x.reason?.status === 409).length, 29);
+await assert.rejects(run({ action: "reset", round: currentRound }), {
+  status: 409,
+});
+assert.equal((await read()).syncFailed, false);
+console.log("30 competing resets and stale retry leave a single healthy round");
+global.fetch = goodFetch;
+const restoredRound = (await read()).round;
+for (let i = 0; i < 3; i++) {
+  outage = true;
+  const operation = save({ ...row, id: String(700 + i) }, restoredRound);
+  tries = 0;
+  assert((await run({ ...operation, recover: true })).emergency);
+  assert.equal(tries, 1);
+  assert((await run({ ...operation, recover: true })).emergency);
+  outage = false;
+  const restored = await run({ action: "list", recover: true });
+  assert.equal(restored.rows.length, i + 1);
+  assert.equal(restored.totals[0], (i + 1) * 10);
+}
+console.log(
+  "three repeated emergency replays, one primary probe per offline write",
+);
 await db.close();
