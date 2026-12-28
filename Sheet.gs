@@ -446,8 +446,19 @@ function bridge_(book, s, req, missions, values, sheetUrl, p) {
     )
       return Object.assign(result, answer);
     const i = values.findIndex((v) => String(v[0]) === r.id);
-    if (!result.emergency && (i < 0 ? 0 : Number(values[i][7])) !== r.version)
-      return { conflict: true };
+    const currentVersion = i < 0 ? 0 : Number(values[i][7]);
+    if (currentVersion !== r.version) {
+      if (!result.emergency) return { conflict: true };
+      // The primary may have a newer version than its last sheet export.
+      // Never replace a pending change for this student with a stale draft.
+      if (result.pending) {
+        const pending = journal
+          .getRange(cursor - result.pending + 1, 3, result.pending, 1)
+          .getValues();
+        if (pending.some(([raw]) => JSON.parse(raw).row.id === r.id))
+          return { conflict: true };
+      }
+    }
     if (!journal) {
       journal = book.insertSheet("비상 기록");
       journal.appendRow(["요청 ID", "기록 시각", "변경 내역"]);

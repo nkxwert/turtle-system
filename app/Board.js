@@ -92,6 +92,11 @@ export default function Board({ signedIn }) {
     [last, savedAt] = useState(null);
   const [lookup, find] = useState(false);
   const active = useRef(false);
+  const listRequest = useRef(null);
+  const [listState, markList] = useState("idle");
+  const loadingList = listState === "loading";
+  const staleList =
+    listState === "failed" || listState === "stale" || loadingList;
   const [resetEntry, confirmEntry] = useState(false);
   const [resetRound, confirmRound] = useState(null);
   const sheetOnly = data?.legacy;
@@ -102,7 +107,7 @@ export default function Board({ signedIn }) {
   function open(x) {
     edit(x);
     find(false);
-    show(false);
+    leaveList();
     say("");
   }
   function clear() {
@@ -143,6 +148,47 @@ export default function Board({ signedIn }) {
       });
     return result;
   }
+  // One background reader per tab. An edit always keeps the version the
+  // operator saw, so an old response cannot replace their draft.
+  function stopList() {
+    listRequest.current?.abort();
+    listRequest.current = null;
+  }
+  function leaveList() {
+    stopList();
+    show(false);
+    markList("idle");
+  }
+  async function refreshList(expectedRound = data.round) {
+    if (listRequest.current) return;
+    const controller = new AbortController();
+    listRequest.current = controller;
+    show(true);
+    markList("loading");
+    try {
+      const fresh = await api({ action: "list" }, controller.signal);
+      if (controller.signal.aborted) return;
+      if (!Array.isArray(fresh.rows)) throw Error();
+      if (fresh.round !== expectedRound) {
+        edit(blank);
+        find(false);
+        search("");
+        select("");
+        say("새 회차로 전환 완료");
+      }
+      set({ ...fresh, complete: true });
+      markList("ready");
+    } catch (err) {
+      if (controller.signal.aborted) return;
+      if (err.status === 401) {
+        clear();
+        return;
+      }
+      markList("failed");
+    } finally {
+      if (listRequest.current === controller) listRequest.current = null;
+    }
+  }
   async function request(action, arg, target) {
     if (active.current) return;
     if (
@@ -153,6 +199,10 @@ export default function Board({ signedIn }) {
       )
     )
       return;
+    if (listRequest.current) {
+      stopList();
+      markList("stale");
+    }
     active.current = true;
     wait(action);
     say("");
@@ -205,15 +255,23 @@ export default function Board({ signedIn }) {
           legacy: !!result.needsInit || !result.dual,
           pending: result.pending ?? 0,
           emergency: !!result.emergency,
-          rows: result.rows ?? prev.rows,
+          rows: result.rows ?? (prev.round === result.round ? prev.rows : []),
+          complete:
+            Array.isArray(result.rows) ||
+            (prev.round === result.round && prev.complete),
         }));
         if (data.round !== result.round) {
           edit(blank);
           find(false);
         }
-        if (list && (action !== "settings" || data.round !== result.round)) {
-          const fresh = await api({ action: "list" });
-          set((prev) => ({ ...prev, ...fresh, rows: fresh.rows || [] }));
+        if (
+          list &&
+          (action !== "settings" ||
+            data.round !== result.round ||
+            data.rev !== result.rev ||
+            data.pending !== result.pending)
+        ) {
+          markList("stale");
         }
         if (action !== "settings") {
           say(
@@ -234,6 +292,7 @@ export default function Board({ signedIn }) {
           say(result.emergency ? "비상 기록 저장 완료" : "저장 완료");
         } else {
           if (row.id === body.row.id) edit(blank);
+          if (list && staleList) refreshList();
           say("삭제 완료");
         }
         set((prev) => {
@@ -260,14 +319,18 @@ export default function Board({ signedIn }) {
       }
       const changed = data && result.round !== data.round;
       if (action === "reset" || changed) {
+        markList("idle");
         edit(blank);
         find(false);
         search("");
         select("");
         say(action === "reset" ? "전체 초기화 완료" : "새 회차로 전환 완료");
       }
-      set({ ...result, rows: result.rows || [] });
-      if (action === "list") show(true);
+      set({
+        ...result,
+        rows: result.rows || [],
+        complete: Array.isArray(result.rows),
+      });
       if (action === "login" || restoring) {
         try {
           const draft = JSON.parse(sessionStorage.getItem("missionPending"));
@@ -280,6 +343,7 @@ export default function Board({ signedIn }) {
       }
     } catch (err) {
       if (err.status === 401) clear();
+      if (action === "reset" && list && err.status !== 401) refreshList();
       if (err.status === 409 || err.status === 400) {
         if (writing || action === "retry") storePending(null);
       }
@@ -303,7 +367,16 @@ export default function Board({ signedIn }) {
           );
         } catch {}
       }
-      if (action !== "read" || err.status !== 401)
+      if (
+        err.status === 409 &&
+        (writing || action === "retry") &&
+        err.message.includes("기록이 변경")
+      ) {
+        say(
+          "다른 담당자가 기록을 변경했습니다. 점수 관리에서 최신 기록을 확인하세요.",
+        );
+        if (list) refreshList();
+      } else if (action !== "read" || err.status !== 401)
         say(err.status ? err.message : "연결을 확인하세요.");
     } finally {
       active.current = false;
@@ -317,6 +390,7 @@ export default function Board({ signedIn }) {
     window.addEventListener("online", check);
     window.addEventListener("offline", check);
     return () => {
+      stopList();
       window.removeEventListener("online", check);
       window.removeEventListener("offline", check);
     };
@@ -385,6 +459,7 @@ export default function Board({ signedIn }) {
   ]);
   useEffect(() => {
     if (
+      staleList ||
       resetRound !== null ||
       !list ||
       !data ||
@@ -401,9 +476,24 @@ export default function Board({ signedIn }) {
       try {
         if (!document.hidden) {
           const result = await api({ action: "totals" });
-          if (stop) return;
+          if (stop || listRequest.current || active.current) return;
           if (result.round !== data.round) {
-            request("list");
+            // Never let someone start an edit in a round known to have closed.
+            set((prev) => ({
+              ...prev,
+              rows: [],
+              totals: null,
+              complete: false,
+            }));
+            refreshList();
+            return;
+          }
+          if (
+            (result.rev != null && result.rev !== data.rev) ||
+            (result.pending ?? 0) !== (data.pending ?? 0) ||
+            !!result.emergency !== !!data.emergency
+          ) {
+            refreshList();
             return;
           }
           set((prev) => ({
@@ -425,7 +515,19 @@ export default function Board({ signedIn }) {
       stop = true;
       clearTimeout(timer);
     };
-  }, [list, busy, settings, offline, sheetOnly, data?.round, resetRound]);
+  }, [
+    list,
+    busy,
+    settings,
+    offline,
+    sheetOnly,
+    data?.round,
+    data?.rev,
+    data?.pending,
+    data?.emergency,
+    resetRound,
+    listState,
+  ]);
   useEffect(() => {
     if (!msg.endsWith("완료")) return;
     const id = setTimeout(() => say(""), 1800);
@@ -509,7 +611,7 @@ export default function Board({ signedIn }) {
       type="button"
       className="trash"
       aria-label={r.name + " 삭제"}
-      disabled={!!busy || !!pending}
+      disabled={!!busy || !!pending || staleList}
       onClick={(e) => {
         e.stopPropagation();
         remove(r);
@@ -530,8 +632,8 @@ export default function Board({ signedIn }) {
                 disabled={!!busy || restoring}
                 className={list === !!i ? "active" : ""}
                 onClick={() => {
-                  if (i) request("list");
-                  else show(false);
+                  if (i) refreshList();
+                  else leaveList();
                   say("");
                 }}
               >
@@ -559,6 +661,7 @@ export default function Board({ signedIn }) {
               if (!busy) {
                 setReview(null);
                 panel(false);
+                if (list && staleList) refreshList();
                 say("");
               }
             }}
@@ -611,10 +714,13 @@ export default function Board({ signedIn }) {
               )}
               <button
                 aria-label="새로고침"
-                disabled={!!busy}
-                onClick={() => request("list")}
+                disabled={!!busy || loadingList}
+                onClick={() => {
+                  say("");
+                  refreshList();
+                }}
               >
-                <RefreshCw className={busy === "list" ? "spin" : ""} />
+                <RefreshCw className={loadingList ? "spin" : ""} />
               </button>
               <button
                 className="primary"
@@ -652,17 +758,25 @@ export default function Board({ signedIn }) {
         )}
         {list ? (
           <>
-            <div className="grid grid-cols-2 gap-3 mb-5">
+            {loadingList && <small role="status">목록 갱신 중</small>}
+            {listState === "failed" && (
+              <small className="warning" role="status">
+                목록 갱신 실패 · 새로고침하세요.
+              </small>
+            )}
+            <div className="grid grid-cols-2 gap-3 mb-5" data-stale={staleList}>
               {teams.map((t, i) => (
                 <article key={t} className={"team" + i}>
                   <Team i={i} />
                   <b>
-                    {(
-                      data.totals?.[i] ??
-                      rows
-                        .filter((r) => r.team === i)
-                        .reduce((a, r) => a + total(r), 0)
-                    ).toLocaleString()}
+                    {!data.complete && !data.totals
+                      ? "–"
+                      : (
+                          data.totals?.[i] ??
+                          rows
+                            .filter((r) => r.team === i)
+                            .reduce((a, r) => a + total(r), 0)
+                        ).toLocaleString()}
                     점
                   </b>
                 </article>
@@ -693,10 +807,13 @@ export default function Board({ signedIn }) {
                   ))}
                 </select>
               </div>
-              <div className="cards md:hidden">
+              <div className="cards md:hidden" data-stale={staleList}>
                 {visible.map((r) => (
                   <div key={r.id}>
-                    <button disabled={!!busy} onClick={() => open(r)}>
+                    <button
+                      disabled={!!busy || !!pending}
+                      onClick={() => open(r)}
+                    >
                       <span className={"badge team" + r.team}>
                         {r.team === 0 ? (
                           <Rabbit aria-label="토끼팀" />
@@ -715,7 +832,10 @@ export default function Board({ signedIn }) {
                   </div>
                 ))}
               </div>
-              <div className="overflow-auto hidden md:block">
+              <div
+                className="overflow-auto hidden md:block"
+                data-stale={staleList}
+              >
                 <table>
                   <thead>
                     <tr>
@@ -728,7 +848,10 @@ export default function Board({ signedIn }) {
                   </thead>
                   <tbody>
                     {visible.map((r) => (
-                      <tr key={r.id} onClick={() => !busy && open(r)}>
+                      <tr
+                        key={r.id}
+                        onClick={() => !busy && !pending && open(r)}
+                      >
                         <td>{r.id}</td>
                         <td>{r.name}</td>
                         <td
@@ -743,7 +866,10 @@ export default function Board({ signedIn }) {
                           <b>{total(r)}</b>
                         </td>
                         <td>
-                          <button aria-label={r.name + " 수정"}>
+                          <button
+                            disabled={!!busy || !!pending}
+                            aria-label={r.name + " 수정"}
+                          >
                             <ChevronRight />
                           </button>
                         </td>
@@ -753,12 +879,18 @@ export default function Board({ signedIn }) {
                   </tbody>
                 </table>
               </div>
-              {!visible.length && <small>표시할 기록이 없습니다</small>}
+              {!staleList && !visible.length && (
+                <small>표시할 기록이 없습니다</small>
+              )}
             </section>
             <button
               className="reset-all"
               disabled={
-                !!busy || !!pending || data.emergency || data.conflictCount > 0
+                !!busy ||
+                staleList ||
+                !!pending ||
+                data.emergency ||
+                data.conflictCount > 0
               }
               onClick={() => {
                 if (

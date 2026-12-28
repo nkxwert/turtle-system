@@ -593,3 +593,11 @@ dialog .exit,
   opacity: 0.4;
   cursor: not-allowed;
 }
+
+/* Keep cached rows interactive while the latest roster is fetched. */
+[data-stale="true"] {
+  filter: grayscale(1);
+}
+[data-stale="true"] :is(article, button, td, b, em, span, svg) {
+  color: #626b78;
+}

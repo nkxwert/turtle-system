@@ -286,7 +286,10 @@ export default function Preferences({
                 )
               )
                 return;
-              request("configure", { prefs });
+              request("configure", {
+                prefs,
+                expectedPrefs: data.needsInit ? undefined : data.prefs,
+              });
             }}
           >
             {busy === "configure" && <LoaderCircle className="spin" />}

@@ -163,4 +163,22 @@ assert((await read()).syncFailed);
 await sync({ scheduled: true });
 assert.equal((await read()).syncFailed, false);
 console.log("competing saves and scheduled recovery passed");
+const initialPrefs = (await read()).prefs;
+await run({
+  action: "configure",
+  expectedPrefs: initialPrefs,
+  prefs: { ...initialPrefs, minutes: 10 },
+});
+await assert.rejects(
+  run({
+    action: "configure",
+    expectedPrefs: initialPrefs,
+    prefs: { ...initialPrefs, minutes: 30 },
+  }),
+  /다른 담당자가 설정/,
+);
+const latest = await read();
+assert.equal(latest.prefs.minutes, 10);
+assert.equal(latest.syncFailed, false);
+console.log("stale settings rejected without scheduling a spurious sync");
 await db.close();

@@ -54,6 +54,41 @@ begin
  return answer;
 end $$;
 
+-- STABLE pins one MVCC snapshot for round, student records and totals
+-- without blocking other operators' score writes.
+create or replace function mission.board_snapshot(p jsonb) returns jsonb
+language plpgsql stable set search_path=mission,pg_temp as $$
+declare
+ a text:=p->>'action'; b board%rowtype; x jsonb; result jsonb:='{}';
+begin
+ select * into b from board where singleton;
+ if not found then return '{"uninitialized":true}'; end if;
+ if a in ('lookup','list','read','totals') and b.prefs->>'mode'='apps' then
+   return jsonb_build_object('routeApps',true,'prefs',b.prefs);
+ end if;
+ result=result||jsonb_build_object('round',b.round,'prefs',b.prefs,'rev',b.rev,
+   'lastSync',b.synced_at,'syncFailed',b.failed,'dirty',b.rev<>b.synced,
+   'due', b.failed or b.checked_at is null or now()-b.checked_at>=make_interval(mins=>(b.prefs->>'minutes')::int),
+   'conflictCount',(select count(*) from conflicts));
+ if a='status' then return result; end if;
+ if a='lookup' then
+   return result||jsonb_build_object('student',(select entry from students where round=b.round and id=p->>'id'));
+ end if;
+ if a='merge' then result=result||jsonb_build_object('alignment',b.alignment); end if;
+ if a in ('list','reset','align') or (a='merge' and (b.rev<>b.synced or p->>'snapshot'='true')) then
+   result=result||jsonb_build_object('rows',coalesce((select jsonb_agg(entry order by id) from students where round=b.round),'[]'::jsonb));
+ end if;
+ if a='settings' then
+   result=result||jsonb_build_object('issues',coalesce((select jsonb_agg(jsonb_build_object('event',event,'current',entry)) from conflicts left join students on round=b.round and id=event->'row'->>'id'),'[]'::jsonb));
+ end if;
+ select jsonb_build_array(coalesce(sum(points) filter(where team='0'),0),coalesce(sum(points) filter(where team='1'),0))
+ into x from (select entry->>'team' team, (select sum(v::int) from jsonb_array_elements_text(entry->'scores') v) points from students where round=b.round) t;
+ result=result||jsonb_build_object('totals',x);
+ if a='totals' then return result; end if;
+ return result||jsonb_build_object('missions',b.missions,'sheetUrl',b.link);
+end $$;
+revoke all on function mission.board_snapshot(jsonb) from public,anon,authenticated;
+
 create or replace function public.mission_rpc(p jsonb) returns jsonb
 language plpgsql security definer set search_path=mission,pg_temp as $$
 declare
@@ -88,9 +123,10 @@ begin
      insert into students select (p->>'round')::bigint,t->>'id',t from jsonb_array_elements(p->'rows') t;
    end if;
  end if;
- if changes then select * into b from board for update; else select * into b from board; end if;
+ if not changes then return mission.board_snapshot(p); end if;
+ select * into b from board where singleton for update;
  if not found then return '{"uninitialized":true}'; end if;
- if a in ('save','delete','lookup','list','read','totals') and b.prefs->>'mode'='apps' then
+ if a in ('save','delete') and b.prefs->>'mode'='apps' then
    return jsonb_build_object('routeApps',true,'prefs',b.prefs);
  end if;
  if a in ('save','delete') then
@@ -126,6 +162,8 @@ begin
    result='{"aligned":true}';
  elsif a='merge' then
    if p->>'sheetUrl' is distinct from b.link then return '{"wrongSheet":true}'; end if;
+   if p ? 'expectedPrefs' and p->'expectedPrefs' is distinct from b.prefs
+      and p->'prefs' is distinct from b.prefs then return '{"stalePrefs":true}'; end if;
    for x in select * from jsonb_array_elements(p->'events') loop
      perform apply_event(x,true);
    end loop;
@@ -156,27 +194,7 @@ begin
    update board set round=round+1,rev=rev+1 where singleton = true;
    result='{"archived":true}';
  end if;
- if changes then select * into b from board; end if;
- result=result||jsonb_build_object('round',b.round,'prefs',b.prefs,'rev',b.rev,
-   'lastSync',b.synced_at,'syncFailed',b.failed,'dirty',b.rev<>b.synced,
-   'due', b.failed or b.checked_at is null or now()-b.checked_at>=make_interval(mins=>(b.prefs->>'minutes')::int),
-   'conflictCount',(select count(*) from conflicts));
- if a='status' then return result; end if;
- if a='lookup' then
-   return result||jsonb_build_object('student',(select entry from students where round=b.round and id=p->>'id'));
- end if;
- if a='merge' then result=result||jsonb_build_object('alignment',b.alignment); end if;
- if a in ('list','reset','align') or (a='merge' and (b.rev<>b.synced or p->>'snapshot'='true')) then
-   result=result||jsonb_build_object('rows',coalesce((select jsonb_agg(entry order by id) from students where round=b.round),'[]'::jsonb));
- end if;
- if a='settings' then
-   result=result||jsonb_build_object('issues',coalesce((select jsonb_agg(jsonb_build_object('event',event,'current',entry)) from conflicts left join students on round=b.round and id=event->'row'->>'id'),'[]'::jsonb));
- end if;
- select jsonb_build_array(coalesce(sum(points) filter(where team='0'),0),coalesce(sum(points) filter(where team='1'),0))
- into x from (select entry->>'team' team, (select sum(v::int) from jsonb_array_elements_text(entry->'scores') v) points from students where round=b.round) t;
- result=result||jsonb_build_object('totals',x);
- if a='totals' then return result; end if;
- return result||jsonb_build_object('missions',b.missions,'sheetUrl',b.link);
+ return result||mission.board_snapshot(p);
 end $$;
 revoke all on function public.mission_rpc(jsonb) from public,anon,authenticated;
 grant execute on function public.mission_rpc(jsonb) to service_role;

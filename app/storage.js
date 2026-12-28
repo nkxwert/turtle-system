@@ -11,6 +11,7 @@ export class Problem extends Error {
 }
 // Preserve transient-error retries without exposing provider bodies or credentials.
 class ProviderError extends Error {}
+class StalePreferences extends Problem {}
 const stages = {
   status: "연결 확인",
   probe: "쓰기 검사",
@@ -82,6 +83,11 @@ async function post(url, body, headers = {}, timeout = 12000) {
   }
 }
 function checked(result) {
+  if (result.stalePrefs)
+    throw new StalePreferences(
+      "다른 담당자가 설정을 바꿨습니다. 설정을 다시 열어주세요.",
+      409,
+    );
   if (result.conflict)
     throw new Problem("기록이 변경됐습니다. 새로고침하세요.", 409);
   if (result.wrongSheet) throw new Problem("연결된 시트가 다릅니다.", 409);
@@ -302,6 +308,7 @@ function connectionPlan(existing, delta, approval) {
 }
 
 export async function sync({
+  expectedPrefs,
   approval,
   prefs,
   force = false,
@@ -368,6 +375,7 @@ export async function sync({
         delta.rev !== state.rev
       ),
       events: [...delta.events, ...imports],
+      expectedPrefs,
       prefs,
       sheetUrl: delta.sheetUrl,
     });
@@ -411,7 +419,9 @@ export async function sync({
     }
     return snapshot;
   } catch (e) {
-    await sql({ action: "failure" }).catch(() => {});
+    // A rejected settings edit did not alter either store.
+    if (!(e instanceof StalePreferences))
+      await sql({ action: "failure" }).catch(() => {});
     throw e;
   }
 }
@@ -511,6 +521,7 @@ async function route(e) {
     )
       await sync({
         prefs: e.prefs,
+        expectedPrefs: e.expectedPrefs,
         approval: action === "sync" ? e.approval : undefined,
         force: true,
         round: e.round,

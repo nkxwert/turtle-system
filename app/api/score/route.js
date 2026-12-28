@@ -32,6 +32,7 @@ export async function POST(req) {
       id,
       op,
       prefs,
+      expectedPrefs,
       version,
       choice,
       confirmation,
@@ -55,7 +56,8 @@ export async function POST(req) {
     const saving = action === "save";
     if (
       (saving || deleting) &&
-      (!row ||
+      (!Number.isSafeInteger(round) ||
+        !row ||
         typeof row.id !== "string" ||
         !/^\d{1,12}$/.test(row.id) ||
         !Number.isSafeInteger(row.version) ||
@@ -126,6 +128,7 @@ export async function POST(req) {
       op,
       version,
       choice,
+      expectedPrefs: action === "configure" ? expectedPrefs : undefined,
       prefs:
         action === "configure"
           ? {
