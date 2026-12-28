@@ -1,5 +1,5 @@
 "use client";
-import { useState, useEffect, useRef } from "react";
+import { useState, useEffect, useMemo, useRef } from "react";
 import {
   Flag,
   ExternalLink,
@@ -38,7 +38,7 @@ function Logo() {
   );
 }
 
-function ResetCheck({ cancel, submit }) {
+function ResetCheck({ title, cancel, submit }) {
   const dialog = useRef(null);
   const [word, typeWord] = useState("");
   useEffect(() => {
@@ -51,7 +51,7 @@ function ResetCheck({ cancel, submit }) {
       onCancel={cancel}
       className="reset-check"
     >
-      <h1 id="reset-title">전체 초기화</h1>
+      <h1 id="reset-title">{title}</h1>
       <label>
         확인을 위해 <strong>초기화</strong>를 입력하세요.
         <input
@@ -92,6 +92,7 @@ export default function Board({ signedIn }) {
     [last, savedAt] = useState(null);
   const [lookup, find] = useState(false);
   const active = useRef(false);
+  const [resetEntry, confirmEntry] = useState(false);
   const [resetRound, confirmRound] = useState(null);
   const sheetOnly = data?.legacy;
   const patch = (x) => {
@@ -106,6 +107,7 @@ export default function Board({ signedIn }) {
   }
   function clear() {
     restore(false);
+    confirmEntry(false);
     setReview(null);
     panel(false);
     set(null);
@@ -122,12 +124,16 @@ export default function Board({ signedIn }) {
       else sessionStorage.removeItem("missionPending");
     } catch {}
   }
-  async function api(body) {
+  async function api(body, signal) {
+    const timeout = AbortSignal.timeout(58000);
     const res = await fetch("/api/score", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(body),
-      signal: AbortSignal.timeout(58000),
+      signal:
+        signal && AbortSignal.any
+          ? AbortSignal.any([signal, timeout])
+          : timeout,
     });
     const result = await res.json();
     if (!res.ok)
@@ -334,17 +340,21 @@ export default function Board({ signedIn }) {
       sheetOnly ||
       list ||
       row.version ||
+      resetEntry ||
       !row.id ||
       restoring ||
       busy ||
       !lookup
     )
       return;
-    let cancelled = false;
+    const controller = new AbortController();
     const timer = setTimeout(async () => {
       try {
-        const result = await api({ action: "lookup", id: row.id });
-        if (cancelled) return;
+        const result = await api(
+          { action: "lookup", id: row.id },
+          controller.signal,
+        );
+        if (controller.signal.aborted) return;
         if (result.round !== data.round) {
           request("read");
           return;
@@ -353,17 +363,26 @@ export default function Board({ signedIn }) {
         set((prev) => ({ ...prev, emergency: !!result.emergency }));
         find(false);
       } catch (err) {
-        if (!cancelled) {
+        if (!controller.signal.aborted) {
           if (err.status === 401) clear();
           say("조회 실패 · 학번을 다시 입력하세요.");
         }
       }
     }, 300);
     return () => {
-      cancelled = true;
+      controller.abort();
       clearTimeout(timer);
     };
-  }, [row.id, lookup, busy, list, restoring, data?.round, sheetOnly]);
+  }, [
+    row.id,
+    lookup,
+    busy,
+    list,
+    restoring,
+    data?.round,
+    sheetOnly,
+    resetEntry,
+  ]);
   useEffect(() => {
     if (
       resetRound !== null ||
@@ -416,6 +435,15 @@ export default function Board({ signedIn }) {
     if (confirm(r.id + " " + r.name + " 학생의 모든 미션 점수를 삭제할까요?"))
       request("delete", undefined, r);
   }
+  const visible = useMemo(() => {
+    if (!list || !data?.rows) return [];
+    if (filter === "" && !q) return data.rows;
+    return data.rows.filter(
+      (r) =>
+        (filter === "" || r.team === +filter) &&
+        (r.id.includes(q) || r.name.includes(q)),
+    );
+  }, [list, data?.rows, filter, q]);
   if (!data && !restoring)
     return (
       <main className="login">
@@ -476,11 +504,6 @@ export default function Board({ signedIn }) {
       </main>
     );
   const { rows, missions } = data ?? { rows: [], missions: [] };
-  const visible = rows.filter(
-    (r) =>
-      (filter === "" || r.team === +filter) &&
-      (r.id.includes(q) || r.name.includes(q)),
-  );
   const trash = (r) => (
     <button
       type="button"
@@ -603,11 +626,24 @@ export default function Board({ signedIn }) {
               </button>
             </div>
           ) : (
-            <button disabled={!!busy} onClick={() => open(blank)}>
+            <button
+              disabled={!!busy || restoring || !!pending}
+              onClick={() => confirmEntry(true)}
+            >
               초기화
             </button>
           )}
         </div>
+        {resetEntry && (
+          <ResetCheck
+            title="입력 내용 초기화"
+            cancel={() => confirmEntry(false)}
+            submit={() => {
+              confirmEntry(false);
+              if (!busy && !restoring && !pending) open(blank);
+            }}
+          />
+        )}
         {msg && (
           <small className="toast" role="status">
             {msg.endsWith("완료") && <Check />}
@@ -742,6 +778,7 @@ export default function Board({ signedIn }) {
             </button>
             {resetRound !== null && (
               <ResetCheck
+                title="전체 초기화"
                 cancel={() => confirmRound(null)}
                 submit={(confirmation) => {
                   confirmRound(null);
